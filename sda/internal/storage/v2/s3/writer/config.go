@@ -20,8 +20,11 @@ import (
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/neicnordic/sensitive-data-archive/internal/storage/v2/locationbroker"
 	"github.com/neicnordic/sensitive-data-archive/internal/storage/v2/storageerrors"
+	"github.com/neicnordic/sensitive-data-archive/pkg/observability"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/aws/aws-sdk-go-v2/otelaws" // nolint: staticcheck
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type endpointConfig struct {
@@ -46,18 +49,24 @@ type endpointConfig struct {
 func loadConfig(backendName string) ([]*endpointConfig, error) {
 	var endpointConf []*endpointConfig
 
-	if err := viper.UnmarshalKey(
+	err := viper.UnmarshalKey(
 		"storage."+backendName+".s3",
 		&endpointConf,
 		func(config *mapstructure.DecoderConfig) {
 			config.WeaklyTypedInput = true
 			config.ZeroFields = true
 		},
-	); err != nil {
+	)
+	if err != nil {
 		return nil, err
 	}
 
+	var writerEndpoints []*endpointConfig
+
 	for _, e := range endpointConf {
+		// A writer_disabled entry is the config for a reader. Writing to it is
+		// not supported, and deleting counts as a write, so it is dropped here
+		// and the writer never sees it.
 		if e.WriterDisabled {
 			continue
 		}
@@ -110,9 +119,11 @@ func loadConfig(backendName string) ([]*endpointConfig, error) {
 				e.Region = "us-east-1"
 			}
 		}
+
+		writerEndpoints = append(writerEndpoints, e)
 	}
 
-	return endpointConf, nil
+	return writerEndpoints, nil
 }
 
 func (endpointConf *endpointConfig) getS3Client(ctx context.Context) (*s3.Client, error) {
@@ -151,6 +162,7 @@ func (endpointConf *endpointConfig) getS3Client(ctx context.Context) (*s3.Client
 			o.UsePathStyle = true
 			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 			o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+			otelaws.AppendMiddlewares(&o.APIOptions)
 		},
 	)
 
@@ -186,6 +198,12 @@ func (endpointConf *endpointConfig) transportConfigS3() (http.RoundTripper, erro
 }
 
 func (endpointConf *endpointConfig) findActiveBucket(ctx context.Context, backendName string, locationBroker locationbroker.LocationBroker) (string, error) {
+	ctx, span := observability.StartSpan(ctx, "storage.s3.writer.findActiveBucket",
+		attribute.String("backend", backendName),
+		attribute.String("endpoint", endpointConf.Endpoint),
+	)
+	defer span.End()
+
 	client, err := endpointConf.getS3Client(ctx)
 	if err != nil {
 		return "", fmt.Errorf("failed to create S3 client to endpoint: %s, due to %v", endpointConf.Endpoint, err)
@@ -213,25 +231,34 @@ func (endpointConf *endpointConfig) findActiveBucket(ctx context.Context, backen
 		return activeBucket, nil
 	}
 
-	slices.SortFunc(bucketsWithPrefix, strings.Compare)
+	sortBucketsNumerically(bucketsWithPrefix, endpointConf.BucketPrefix)
+
+	// Without limits every bucket has room, so skip the location broker, whose database lookup can be slow
+	if endpointConf.MaxObjects == 0 && endpointConf.maxSizeBytes == 0 {
+		return bucketsWithPrefix[0], nil
+	}
 
 	// find first bucket with available object count and size
 	for _, bucket := range bucketsWithPrefix {
 		loc := endpointConf.Endpoint + "/" + bucket
-		count, err := locationBroker.GetObjectCount(ctx, backendName, loc)
-		if err != nil {
-			return "", fmt.Errorf("failed to get object count of location %s, due to %v", loc, err)
-		}
-		if count >= endpointConf.MaxObjects && endpointConf.MaxObjects > 0 {
-			continue
+		if endpointConf.MaxObjects > 0 {
+			count, err := locationBroker.GetObjectCount(ctx, backendName, loc)
+			if err != nil {
+				return "", fmt.Errorf("failed to get object count of location %s, due to %v", loc, err)
+			}
+			if count >= endpointConf.MaxObjects {
+				continue
+			}
 		}
 
-		size, err := locationBroker.GetSize(ctx, backendName, loc)
-		if err != nil {
-			return "", fmt.Errorf("failed to get size of location %s, due to %v", loc, err)
-		}
-		if size >= endpointConf.maxSizeBytes && endpointConf.maxSizeBytes > 0 {
-			continue
+		if endpointConf.maxSizeBytes > 0 {
+			size, err := locationBroker.GetSize(ctx, backendName, loc)
+			if err != nil {
+				return "", fmt.Errorf("failed to get size of location %s, due to %v", loc, err)
+			}
+			if size >= endpointConf.maxSizeBytes {
+				continue
+			}
 		}
 
 		return bucket, nil
@@ -253,4 +280,23 @@ func (endpointConf *endpointConfig) findActiveBucket(ctx context.Context, backen
 	}
 
 	return activeBucket, nil
+}
+
+// sortBucketsNumerically sorts buckets in place by the integer suffix that
+// follows prefix so `<prefix>10` comes after `<prefix>9`, not after
+// `<prefix>1`. With plain lexical ordering the 11th bucket lookup picked
+// `<prefix>9` as the "latest" entry and tried to recreate `<prefix>2`,
+// which the S3 API then rejected with BucketAlreadyExists (#2413). If a
+// bucket name can't be parsed as `<prefix><number>` we fall back to
+// lexical ordering between that pair so the function stays total.
+func sortBucketsNumerically(buckets []string, prefix string) {
+	slices.SortFunc(buckets, func(a, b string) int {
+		aInc, aErr := strconv.Atoi(strings.TrimPrefix(a, prefix))
+		bInc, bErr := strconv.Atoi(strings.TrimPrefix(b, prefix))
+		if aErr != nil || bErr != nil {
+			return strings.Compare(a, b)
+		}
+
+		return aInc - bInc
+	})
 }

@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/neicnordic/sensitive-data-archive/internal/database"
 	"github.com/neicnordic/sensitive-data-archive/internal/storage/v2/locationbroker"
 	"github.com/neicnordic/sensitive-data-archive/internal/storage/v2/storageerrors"
+	"github.com/neicnordic/sensitive-data-archive/mocks"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
@@ -67,7 +67,7 @@ func (ts *WriterTestSuite) SetupTest() {
 	ts.dir2 = ts.T().TempDir()
 	ts.locationBrokerMock = &mockLocationBroker{}
 
-	if err := os.WriteFile(filepath.Join(ts.configDir, "config.yaml"), []byte(fmt.Sprintf(`
+	err := os.WriteFile(filepath.Join(ts.configDir, "config.yaml"), []byte(fmt.Sprintf(`
 storage:
   test:
     posix:
@@ -77,7 +77,8 @@ storage:
     - path: %s
       max_objects: 5
       max_size: 5kb
-`, ts.dir1, ts.dir2)), 0600); err != nil {
+`, ts.dir1, ts.dir2)), 0600)
+	if err != nil {
 		ts.FailNow(err.Error())
 	}
 
@@ -88,7 +89,6 @@ storage:
 	if err := viper.ReadInConfig(); err != nil {
 		ts.FailNow(err.Error())
 	}
-	var err error
 	ts.locationBrokerMock.On("GetObjectCount", ts.dir1).Return(0, nil).Once()
 	ts.locationBrokerMock.On("GetSize", ts.dir1).Return(0, nil).Once()
 	ts.locationBrokerMock.On("GetObjectCount", ts.dir2).Return(0, nil).Once()
@@ -320,7 +320,7 @@ func (ts *WriterTestSuite) TestRemoveFile_LocationNotConfigured() {
 
 func (ts *WriterTestSuite) TestWriteFile_NoMockLocationBroker_FirstDirFull() {
 	content := "test file 2"
-	lb, err := locationbroker.NewLocationBroker(&notImplementedDatabase{}, locationbroker.CacheTTL(0))
+	lb, err := locationbroker.NewLocationBroker(&mocks.MockDatabase{}, locationbroker.CacheTTL(0))
 	ts.NoError(err)
 
 	writer, err := NewWriter(context.TODO(), "test", lb)
@@ -350,34 +350,38 @@ func (ts *WriterTestSuite) TestWriteFile_NoMockLocationBroker_FirstDirFull() {
 	ts.Len(tmpFiles, 0)
 }
 
-type notImplementedDatabase struct {
+// TestIsUsable_NoLimits checks that a path without max_objects and max_size never asks the
+// location broker, whose database lookup can take minutes on a large sda.files (#2695).
+func (ts *WriterTestSuite) TestIsUsable_NoLimits() {
+	broker := &mockLocationBroker{}
+
+	usable, err := (&endpointConfig{Path: ts.dir1}).isUsable(context.TODO(), "test", broker)
+	ts.NoError(err)
+	ts.True(usable)
+	broker.AssertNotCalled(ts.T(), "GetObjectCount", mock.Anything)
+	broker.AssertNotCalled(ts.T(), "GetSize", mock.Anything)
 }
 
-func (m *notImplementedDatabase) GetSizeAndObjectCountOfLocation(_ context.Context, _ string) (uint64, uint64, error) {
-	panic("function not expected to be called in unit tests")
+// TestIsUsable_OnlyMaxObjects checks that the size is not looked up when max_size is not set.
+func (ts *WriterTestSuite) TestIsUsable_OnlyMaxObjects() {
+	broker := &mockLocationBroker{}
+	broker.On("GetObjectCount", ts.dir1).Return(9, nil).Once()
+
+	usable, err := (&endpointConfig{Path: ts.dir1, MaxObjects: 10}).isUsable(context.TODO(), "test", broker)
+	ts.NoError(err)
+	ts.True(usable)
+	broker.AssertExpectations(ts.T())
+	broker.AssertNotCalled(ts.T(), "GetSize", mock.Anything)
 }
 
-func (m *notImplementedDatabase) GetUploadedSubmissionFilePathAndLocation(_ context.Context, _, _ string) (string, string, error) {
-	panic("function not expected to be called in unit tests")
-}
-func (m *notImplementedDatabase) GetArchiveLocation(_ string) (string, error) {
-	panic("function not expected to be called in unit tests")
-}
-func (m *notImplementedDatabase) GetArchivePathAndLocation(_ string) (string, string, error) {
-	panic("function not expected to be called in unit tests")
-}
-func (m *notImplementedDatabase) GetMappingData(_ string) (*database.MappingData, error) {
-	panic("function not expected to be called in unit tests")
-}
+// TestIsUsable_OnlyMaxSize checks that the object count is not looked up when max_objects is not set.
+func (ts *WriterTestSuite) TestIsUsable_OnlyMaxSize() {
+	broker := &mockLocationBroker{}
+	broker.On("GetSize", ts.dir1).Return(100, nil).Once()
 
-func (m *notImplementedDatabase) GetSubmissionLocation(_ context.Context, _ string) (string, error) {
-	panic("function not expected to be called in unit tests")
-}
-
-func (m *notImplementedDatabase) IsFileInDataset(_ context.Context, _ string) (bool, error) {
-	panic("function not expected to be called in unit tests")
-}
-
-func (m *notImplementedDatabase) CancelFile(_ context.Context, _, _ string) error {
-	panic("function not expected to be called in unit tests")
+	usable, err := (&endpointConfig{Path: ts.dir1, maxSizeBytes: 100}).isUsable(context.TODO(), "test", broker)
+	ts.NoError(err)
+	ts.False(usable)
+	broker.AssertExpectations(ts.T())
+	broker.AssertNotCalled(ts.T(), "GetObjectCount", mock.Anything)
 }

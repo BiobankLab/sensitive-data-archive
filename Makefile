@@ -175,7 +175,7 @@ integrationtest-sda-download-v2-down:
 	@PR_NUMBER=$$(date +%F) docker compose -f .github/integration/sda-download-v2-integration.yml down -v --remove-orphans
 
 # Lightweight dev stack for download API v2 (webapp development)
-dev-download-v2-up: build-all
+dev-download-v2-up: build-postgresql build-sda
 	@PR_NUMBER=$$(date +%F) docker compose -f dev-tools/download-v2-dev/compose.yml up -d
 	@echo ""
 	@echo "Download API v2 ready at http://localhost:8085"
@@ -184,6 +184,16 @@ dev-download-v2-up: build-all
 
 dev-download-v2-down:
 	@PR_NUMBER=$$(date +%F) docker compose -f dev-tools/download-v2-dev/compose.yml down -v --remove-orphans
+
+# Dev stack for end-to-end key rotation tests (pipeline + download)
+dev-key-rotation-up: build-all
+	@PR_NUMBER=$$(date +%F) docker compose -f dev-tools/key-rotation-test/compose.yml up -d
+	@echo ""
+	@echo "Key rotation test stack ready."
+	@echo "Get a token:  TOKEN=\$$(curl -s http://localhost:8000/tokens | jq -r '.[0]')"
+
+dev-key-rotation-down:
+	@PR_NUMBER=$$(date +%F) docker compose -f dev-tools/key-rotation-test/compose.yml down -v --remove-orphans
 
 # Download benchmark (compares old vs new public endpoints)
 # Uses sda-benchmark.yml which extends sda-s3-integration.yml with benchmark services
@@ -262,6 +272,8 @@ test-sda-sftp-inbox:
 	@docker run --rm -v ./sda-sftp-inbox:/inbox maven:3.9.4-eclipse-temurin-21-alpine sh -c "cd /inbox && mvn test -B"
 test-sda-admin:
 	@cd sda-admin && go test ./... -count=1
+test-sda-doa:
+	@docker run --rm -v ./sda-doa:/doa maven:3.9.16-eclipse-temurin-25 sh -c "cd /doa && mvn test -B -Dtest='!LocalEGADOAApplicationTests'"
 
 # local k8s with k3d
 k3d-version-check: SHELL:=/bin/bash
@@ -282,7 +294,7 @@ k3d-version-check:
 		echo "kubectl is missing";\
 	fi
 k3d-create-cluster:
-	@k3d cluster create --agents 2 --image rancher/k3s:v1.34.2-k3s1 \
+	@k3d cluster create --agents 2 --image rancher/k3s:v1.36.3-k3s1 \
 	--port "80:80@loadbalancer" \
 	--port "443:443@loadbalancer"
 k3d-delete-cluster:

@@ -10,9 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jws"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/jwx-go/jwkfetch/v4"
+	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jws"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -53,9 +54,14 @@ func (u *ValidateFromToken) Authenticate(r *http.Request) (jwt.Token, error) {
 			return nil, err
 		}
 
-		iss, err := url.ParseRequestURI(token.Issuer())
+		issuer, ok := token.Issuer()
+		if !ok {
+			return nil, errors.New("failed to get issuer from token")
+		}
+
+		iss, err := url.ParseRequestURI(issuer)
 		if err != nil || iss.Hostname() == "" {
-			return nil, fmt.Errorf("failed to get issuer from token (%v)", iss)
+			return nil, fmt.Errorf("failed to parse issuer hostname from token (%v)", iss)
 		}
 
 		return token, nil
@@ -64,16 +70,21 @@ func (u *ValidateFromToken) Authenticate(r *http.Request) (jwt.Token, error) {
 		authStr := r.Header.Get("Authorization")
 		tokenStr, err := readTokenFromHeader(authStr)
 		if err != nil {
-			return nil, fmt.Errorf("auth header not valid: %s, (header was %s)", err.Error(), authStr)
+			return nil, fmt.Errorf("authorization header not valid: %w", err)
 		}
 		token, err := jwt.Parse([]byte(tokenStr), jwt.WithKeySet(u.Keyset, jws.WithInferAlgorithmFromKey(true)), jwt.WithValidate(true))
 		if err != nil {
-			return nil, fmt.Errorf("signed token not valid: %s, (token was %s)", err.Error(), tokenStr)
+			return nil, fmt.Errorf("signed token not valid: %w", err)
 		}
 
-		iss, err := url.ParseRequestURI(token.Issuer())
+		issuer, ok := token.Issuer()
+		if !ok {
+			return nil, errors.New("failed to get issuer from token")
+		}
+
+		iss, err := url.ParseRequestURI(issuer)
 		if err != nil || iss.Hostname() == "" {
-			return nil, fmt.Errorf("failed to get issuer from token (%v)", iss)
+			return nil, fmt.Errorf("failed to get issuer hostname from token (%v)", iss)
 		}
 
 		return token, nil
@@ -92,22 +103,14 @@ func (u *ValidateFromToken) ReadJwtPubKeyPath(jwtpubkeypath string) error {
 			}
 			if info.Mode().IsRegular() {
 				log.Debug("Reading file: ", filepath.Join(filepath.Clean(jwtpubkeypath), info.Name()))
-				keyData, err := os.ReadFile(filepath.Join(filepath.Clean(jwtpubkeypath), info.Name()))
+				keyBytes, err := os.ReadFile(filepath.Join(filepath.Clean(jwtpubkeypath), info.Name()))
 				if err != nil {
 					return fmt.Errorf("key file error: %v", err)
 				}
 
-				key, err := jwk.ParseKey(keyData, jwk.WithPEM(true))
+				err = u.ReadJwtPubKeyBytes(keyBytes)
 				if err != nil {
-					return fmt.Errorf("parseKey failed: %v", err)
-				}
-
-				if err := jwk.AssignKeyID(key); err != nil {
-					return fmt.Errorf("assignKeyID failed: %v", err)
-				}
-
-				if err := u.Keyset.AddKey(key); err != nil {
-					return fmt.Errorf("failed to add key to set: %v", err)
+					return err
 				}
 			}
 
@@ -120,8 +123,25 @@ func (u *ValidateFromToken) ReadJwtPubKeyPath(jwtpubkeypath string) error {
 	return nil
 }
 
+func (u *ValidateFromToken) ReadJwtPubKeyBytes(pubKeyBytes []byte) error {
+	key, err := jwk.ParseKey(pubKeyBytes, jwk.WithX509(true))
+	if err != nil {
+		return fmt.Errorf("failed to parse JWT public key, reason: %v", err)
+	}
+
+	if err := jwk.AssignKeyID(key); err != nil {
+		return fmt.Errorf("failed to assign JWK key id, reason: %v", err)
+	}
+
+	if err := u.Keyset.AddKey(key); err != nil {
+		return fmt.Errorf("failed to add JWT key to keyset, reason: %v", err)
+	}
+
+	return nil
+}
+
 // Function for fetching the elixir key from the JWK and transform it to []byte
-func (u *ValidateFromToken) FetchJwtPubKeyURL(jwtpubkeyurl string) error {
+func (u *ValidateFromToken) FetchJwtPubKeyURL(ctx context.Context, jwtpubkeyurl string) error {
 	jwkURL, err := url.ParseRequestURI(jwtpubkeyurl)
 	if err != nil || jwkURL.Scheme == "" || jwkURL.Host == "" {
 		if err != nil {
@@ -130,21 +150,24 @@ func (u *ValidateFromToken) FetchJwtPubKeyURL(jwtpubkeyurl string) error {
 
 		return fmt.Errorf("jwtpubkeyurl is not a proper URL (%s)", jwkURL)
 	}
-	log.Info("jwkURL: ", jwtpubkeyurl)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	u.Keyset, err = jwk.Fetch(ctx, jwtpubkeyurl)
+	client := jwkfetch.NewClient()
+	u.Keyset, err = client.Fetch(ctx, jwtpubkeyurl)
 	if err != nil {
 		return fmt.Errorf("jwk.Fetch failed (%v) for %s", err, jwtpubkeyurl)
 	}
 
-	for it := u.Keyset.Keys(context.Background()); it.Next(context.Background()); {
-		pair := it.Pair()
-		key := pair.Value.(jwk.Key)
-		if err := jwk.AssignKeyID(key); err != nil {
-			return fmt.Errorf("AssignKeyID failed: %v", err)
+	it := u.Keyset.All()
+	// for it := u.Keyset.Keys(context.Background()); it.Next(context.Background()); {
+	for _, v := range it {
+		keyID, ok := v.KeyID()
+		if !ok || keyID == "" {
+			if err := jwk.AssignKeyID(v); err != nil {
+				return fmt.Errorf("AssignKeyID failed: %v", err)
+			}
 		}
 	}
 

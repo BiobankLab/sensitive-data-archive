@@ -11,9 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/XSAM/otelsql"
 	"github.com/lib/pq"
 	"github.com/neicnordic/sensitive-data-archive/cmd/download/config"
 	log "github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel/metric"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 )
 
 // Query name constants
@@ -35,7 +38,7 @@ const (
 // paginatedFileBase is the shared SELECT+JOIN+LATERAL block for keyset-paginated
 // dataset file queries. Each variant appends its own WHERE filter and LIMIT clause.
 const paginatedFileBase = `
-		SELECT f.stable_id, f.submission_file_path, f.archive_file_size,
+		SELECT f.stable_id, COALESCE(fd.download_path, f.submission_file_path), f.archive_file_size,
 		       f.decrypted_file_size, cs.checksums
 		FROM sda.files f
 		INNER JOIN sda.file_dataset fd ON f.id = fd.file_id
@@ -51,126 +54,121 @@ const paginatedFileBase = `
 // These are prepared at startup to verify correctness and improve performance.
 var queries = map[string]string{
 	// getAllDatasets returns all datasets (for allow-all-data mode)
-	getAllDatasetsQuery: `
-		SELECT DISTINCT d.stable_id, d.title, d.description, d.created_at
-		FROM sda.datasets d
-		ORDER BY d.created_at DESC`,
+	getAllDatasetsQuery: `SELECT DISTINCT d.stable_id, d.title, d.description, d.created_at
+FROM sda.datasets d
+ORDER BY d.created_at DESC`,
 
 	// getDatasetIDsByUser returns dataset stable_ids where the user is the submission_user
 	// This follows the data ownership model used by the API service
-	getDatasetIDsByUserQuery: `
-		SELECT DISTINCT d.stable_id
-		FROM sda.datasets d
-		INNER JOIN sda.file_dataset fd ON d.id = fd.dataset_id
-		INNER JOIN sda.files f ON fd.file_id = f.id
-		WHERE f.submission_user = $1 AND f.stable_id IS NOT NULL`,
+	getDatasetIDsByUserQuery: `SELECT DISTINCT d.stable_id
+FROM sda.datasets d
+INNER JOIN sda.file_dataset fd ON d.id = fd.dataset_id
+INNER JOIN sda.files f ON fd.file_id = f.id
+WHERE f.submission_user = $1 AND f.stable_id IS NOT NULL`,
 
 	// getUserDatasets returns datasets where the stable_id matches any of the allowed dataset IDs
-	getUserDatasetsQuery: `
-		SELECT DISTINCT d.stable_id, d.title, d.description, d.created_at
-		FROM sda.datasets d
-		WHERE d.stable_id = ANY($1)
-		ORDER BY d.created_at DESC`,
+	getUserDatasetsQuery: `SELECT DISTINCT d.stable_id, d.title, d.description, d.created_at
+FROM sda.datasets d
+WHERE d.stable_id = ANY($1)
+ORDER BY d.created_at DESC`,
 
-	getDatasetInfoQuery: `
-		SELECT
-			d.stable_id,
-			d.title,
-			d.description,
-			d.created_at,
-			COUNT(f.id) as file_count,
-			COALESCE(SUM(f.decrypted_file_size), 0) as total_size
-		FROM sda.datasets d
-		LEFT JOIN sda.file_dataset fd ON d.id = fd.dataset_id
-		LEFT JOIN sda.files f ON fd.file_id = f.id
-		WHERE d.stable_id = $1
-		GROUP BY d.id, d.stable_id, d.title, d.description, d.created_at`,
+	getDatasetInfoQuery: `SELECT
+	d.stable_id,
+	d.title,
+	d.description,
+	d.created_at,
+	COUNT(f.id) as file_count,
+	COALESCE(SUM(f.decrypted_file_size), 0) as total_size
+FROM sda.datasets d
+LEFT JOIN sda.file_dataset fd ON d.id = fd.dataset_id
+LEFT JOIN sda.files f ON fd.file_id = f.id
+WHERE d.stable_id = $1
+GROUP BY d.id, d.stable_id, d.title, d.description, d.created_at`,
 
-	getFileByIDQuery: `
-		SELECT
-			f.stable_id,
-			d.stable_id as dataset_id,
-			f.submission_file_path,
-			f.archive_file_path,
-			f.archive_location,
-			f.archive_file_size,
-			f.decrypted_file_size,
-			c.checksum as decrypted_checksum,
-			c.type as decrypted_checksum_type,
-			f.header,
-			f.created_at
-		FROM sda.files f
-		INNER JOIN sda.file_dataset fd ON f.id = fd.file_id
-		INNER JOIN sda.datasets d ON fd.dataset_id = d.id
-		LEFT JOIN sda.checksums c ON f.id = c.file_id AND c.source = 'UNENCRYPTED'
-		WHERE f.stable_id = $1`,
+	getFileByIDQuery: `SELECT
+	f.stable_id,
+	d.stable_id as dataset_id,
+	COALESCE(fd.download_path, f.submission_file_path),
+	f.archive_file_path,
+	f.archive_location,
+	f.archive_file_size,
+	f.decrypted_file_size,
+	c.checksum as decrypted_checksum,
+	c.type as decrypted_checksum_type,
+	f.header,
+	f.created_at
+FROM sda.files f
+INNER JOIN sda.file_dataset fd ON f.id = fd.file_id
+INNER JOIN sda.datasets d ON fd.dataset_id = d.id
+LEFT JOIN sda.checksums c ON f.id = c.file_id AND c.source = 'UNENCRYPTED'
+WHERE f.stable_id = $1`,
 
-	getFileByPathQuery: `
-		SELECT
-			f.stable_id,
-			d.stable_id as dataset_id,
-			f.submission_file_path,
-			f.archive_file_path,
-			f.archive_location,
-			f.archive_file_size,
-			f.decrypted_file_size,
-			c.checksum as decrypted_checksum,
-			c.type as decrypted_checksum_type,
-			f.header,
-			f.created_at
-		FROM sda.files f
-		INNER JOIN sda.file_dataset fd ON f.id = fd.file_id
-		INNER JOIN sda.datasets d ON fd.dataset_id = d.id
-		LEFT JOIN sda.checksums c ON f.id = c.file_id AND c.source = 'UNENCRYPTED'
-		WHERE d.stable_id = $1 AND f.submission_file_path = $2`,
+	getFileByPathQuery: `SELECT
+	f.stable_id,
+	d.stable_id as dataset_id,
+	COALESCE(fd.download_path, f.submission_file_path),
+	f.archive_file_path,
+	f.archive_location,
+	f.archive_file_size,
+	f.decrypted_file_size,
+	c.checksum as decrypted_checksum,
+	c.type as decrypted_checksum_type,
+	f.header,
+	f.created_at
+FROM sda.files f
+INNER JOIN sda.file_dataset fd ON f.id = fd.file_id
+INNER JOIN sda.datasets d ON fd.dataset_id = d.id
+LEFT JOIN sda.checksums c ON f.id = c.file_id AND c.source = 'UNENCRYPTED'
+WHERE d.stable_id = $1 AND COALESCE(fd.download_path, f.submission_file_path) = $2`,
 
 	// checkFilePermission verifies user has access to the file's dataset
 	// by checking if the dataset stable_id is in the user's visas
-	checkFilePermissionQuery: `
-		SELECT EXISTS(
-			SELECT 1
-			FROM sda.files f
-			INNER JOIN sda.file_dataset fd ON f.id = fd.file_id
-			INNER JOIN sda.datasets d ON fd.dataset_id = d.id
-			WHERE f.stable_id = $1 AND d.stable_id = ANY($2)
-		)`,
+	checkFilePermissionQuery: `SELECT EXISTS(
+	SELECT 1
+	FROM sda.files f
+	INNER JOIN sda.file_dataset fd ON f.id = fd.file_id
+	INNER JOIN sda.datasets d ON fd.dataset_id = d.id
+	WHERE f.stable_id = $1 AND d.stable_id = ANY($2)
+)`,
 
 	// checkDatasetExists checks if a dataset with the given stable_id exists
-	checkDatasetExistsQuery: `
-		SELECT EXISTS(
-			SELECT 1
-			FROM sda.datasets d
-			WHERE d.stable_id = $1
-		)`,
+	checkDatasetExistsQuery: `SELECT EXISTS(
+	SELECT 1
+	FROM sda.datasets d
+	WHERE d.stable_id = $1
+)`,
 
 	// getFileChecksums returns checksums for a file filtered by source (e.g., "ARCHIVED", "UNENCRYPTED").
-	getFileChecksumsQuery: `
-		SELECT c.checksum, c.type
-		FROM sda.checksums c
-		INNER JOIN sda.files f ON c.file_id = f.id
-		WHERE f.stable_id = $1 AND c.source = $2`,
+	getFileChecksumsQuery: `SELECT c.checksum, c.type
+FROM sda.checksums c
+INNER JOIN sda.files f ON c.file_id = f.id
+WHERE f.stable_id = $1 AND c.source = $2`,
 
 	// Keyset-paginated file queries compose from paginatedFileBase (defined below).
 
 	// getDatasetFilesPage returns paginated files in a dataset (no path filter).
-	// Keyset cursor on (submission_file_path, stable_id). $2='' means first page.
+	// Keyset cursor on (COALESCE(fd.download_path, f.submission_file_path), stable_id). $2='' means first page.
 	getDatasetFilesPageQuery: paginatedFileBase + `
-		  AND ($2 = '' OR (f.submission_file_path, f.stable_id) > ($2, $3))
-		ORDER BY f.submission_file_path, f.stable_id
-		LIMIT $4`,
+  AND ($2 = '' OR (COALESCE(fd.download_path, f.submission_file_path), f.stable_id) > ($2, $3))
+ORDER BY COALESCE(fd.download_path, f.submission_file_path), f.stable_id
+LIMIT $4`,
 
-	// getDatasetFilesPageByPath returns a file by exact path (at most 1 result).
+	// getDatasetFilesPageByPath returns files with an exact path. Paths should be unique
+	// within a dataset, but the schema does not enforce it yet (#2654), so it pages on
+	// stable_id to always terminate. $3='' means first page.
 	getDatasetFilesPageByPathQuery: paginatedFileBase + `
-		  AND f.submission_file_path = $2
-		LIMIT $3`,
+  AND COALESCE(fd.download_path, f.submission_file_path) = $2
+  AND ($3 = '' OR f.stable_id > $3)
+ORDER BY f.stable_id
+LIMIT $4`,
 
 	// getDatasetFilesPageByPrefix returns paginated files matching a path prefix.
-	// Keyset cursor on (submission_file_path, stable_id). $3='' means first page.
+	// Keyset cursor on (COALESCE(fd.download_path, f.submission_file_path), stable_id). $3='' means first page.
 	getDatasetFilesPageByPrefixQuery: paginatedFileBase + `
-		  AND f.submission_file_path LIKE $2 ESCAPE '\'
-		  AND ($3 = '' OR (f.submission_file_path, f.stable_id) > ($3, $4))
-		ORDER BY f.submission_file_path, f.stable_id
-		LIMIT $5`,
+  AND COALESCE(fd.download_path, f.submission_file_path) LIKE $2 ESCAPE '\'
+  AND ($3 = '' OR (COALESCE(fd.download_path, f.submission_file_path), f.stable_id) > ($3, $4))
+ORDER BY COALESCE(fd.download_path, f.submission_file_path), f.stable_id
+LIMIT $5`,
 }
 
 // Checksum represents a file checksum with its algorithm type.
@@ -184,7 +182,7 @@ type FileListOptions struct {
 	FilePath   string // exact match (mutually exclusive with PathPrefix)
 	PathPrefix string // prefix match
 	Limit      int    // pageSize + 1 (fetch one extra to detect next page)
-	CursorPath string // last-seen submission_file_path ("" for first page)
+	CursorPath string // last-seen submission_file_path(or file_dataset.download_path is populated) ("" for first page)
 	CursorID   string // tie-breaker: last-seen stable_id ("" for first page)
 }
 
@@ -267,6 +265,7 @@ type File struct {
 type PostgresDB struct {
 	db                 *sql.DB
 	preparedStatements map[string]*sql.Stmt
+	metricsReg         metric.Registration
 }
 
 var db Database
@@ -290,6 +289,12 @@ func Init() error {
 		}
 	}
 
+	pg := &PostgresDB{
+		db:                 nil,
+		preparedStatements: make(map[string]*sql.Stmt),
+		metricsReg:         nil,
+	}
+
 	connStr := fmt.Sprintf(
 		"host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
 		config.DBHost(),
@@ -307,46 +312,60 @@ func Init() error {
 	if config.DBClientCert() != "" && config.DBClientKey() != "" {
 		connStr += fmt.Sprintf(" sslcert=%s sslkey=%s", config.DBClientCert(), config.DBClientKey())
 	}
-
-	sqlDB, err := sql.Open("postgres", connStr)
+	var err error
+	pg.db, err = otelsql.Open("postgres", connStr,
+		otelsql.WithAttributes(
+			semconv.DBSystemPostgreSQL,
+		),
+		otelsql.WithSpanOptions(otelsql.SpanOptions{
+			OmitConnResetSession: true,
+			OmitConnectorConnect: true,
+			OmitConnPrepare:      true,
+			OmitRows:             true,
+			OmitConnQuery:        true,
+		}),
+	)
 	if err != nil {
 		return fmt.Errorf("failed to open database connection: %w", err)
 	}
 
+	pg.metricsReg, err = otelsql.RegisterDBStatsMetrics(pg.db, otelsql.WithAttributes(
+		semconv.DBSystemPostgreSQL,
+	))
+	if err != nil {
+		_ = pg.Close()
+
+		return fmt.Errorf("failed to register database metrics: %w", err)
+	}
+
 	// Configure connection pool
-	sqlDB.SetMaxOpenConns(10)
-	sqlDB.SetMaxIdleConns(5)
-	sqlDB.SetConnMaxLifetime(5 * time.Minute)
+	pg.db.SetMaxOpenConns(10)
+	pg.db.SetMaxIdleConns(5)
+	pg.db.SetConnMaxLifetime(5 * time.Minute)
 
 	// Verify connection
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := sqlDB.PingContext(ctx); err != nil {
+	if err := pg.db.PingContext(ctx); err != nil {
+		_ = pg.Close()
+
 		return fmt.Errorf("failed to ping database: %w", err)
 	}
 
-	log.Info("Database connection established")
-
 	// Prepare all statements to verify correctness and improve performance
-	preparedStatements := make(map[string]*sql.Stmt)
 	for queryName, query := range queries {
-		preparedStmt, err := sqlDB.PrepareContext(ctx, query)
+		preparedStmt, err := pg.db.PrepareContext(ctx, query)
 		if err != nil {
-			log.Errorf("failed to prepare query: %s, due to: %v", queryName, err)
+			_ = pg.Close()
 
 			return errors.Join(fmt.Errorf("failed to prepare query: %s", queryName), err)
 		}
-		preparedStatements[queryName] = preparedStmt
+		pg.preparedStatements[queryName] = preparedStmt
 		log.Debugf("Prepared query: %s", queryName)
 	}
 
-	log.Infof("Successfully prepared %d database queries", len(preparedStatements))
-
-	RegisterDatabase(&PostgresDB{
-		db:                 sqlDB,
-		preparedStatements: preparedStatements,
-	})
+	RegisterDatabase(pg)
 
 	return nil
 }
@@ -367,14 +386,23 @@ func (p *PostgresDB) Ping(ctx context.Context) error {
 
 // Close closes the PostgreSQL database connection and all prepared statements.
 func (p *PostgresDB) Close() error {
+	var err error
 	// Close all prepared statements first
-	for name, stmt := range p.preparedStatements {
-		if err := stmt.Close(); err != nil {
-			log.Warnf("failed to close prepared statement %s: %v", name, err)
+	for queryName, stmt := range p.preparedStatements {
+		if stmtErr := stmt.Close(); stmtErr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to close %s stmt, due to: %w", queryName, stmtErr))
 		}
 	}
 
-	return p.db.Close()
+	if p.db != nil {
+		err = errors.Join(err, p.db.Close())
+	}
+
+	if p.metricsReg != nil {
+		err = errors.Join(err, p.metricsReg.Unregister())
+	}
+
+	return err
 }
 
 // GetAllDatasets returns all datasets (for allow-all-data mode).
@@ -654,7 +682,7 @@ func (p *PostgresDB) GetDatasetFilesPaginated(ctx context.Context, datasetID str
 	switch {
 	case opts.FilePath != "":
 		stmt := p.preparedStatements[getDatasetFilesPageByPathQuery]
-		rows, err = stmt.QueryContext(ctx, datasetID, opts.FilePath, opts.Limit)
+		rows, err = stmt.QueryContext(ctx, datasetID, opts.FilePath, opts.CursorID, opts.Limit)
 	case opts.PathPrefix != "":
 		stmt := p.preparedStatements[getDatasetFilesPageByPrefixQuery]
 		escaped := escapeLikePrefix(opts.PathPrefix)

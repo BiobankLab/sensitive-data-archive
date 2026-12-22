@@ -1,21 +1,172 @@
 name: "PR "
 on:
   pull_request:
-    paths:
-      - "charts/**" # We want to run integration tests if charts are changed, given the chart integration tests
-      - "sda/**"
-      - "sda-download/**"
-      - "sda-validator/orchestrator/**"
-      - "sda-doa/**"
-      - "sda-sftp-inbox/**"
-      - "postgresql/**"
-      - "rabbitmq/**"
+  merge_group:
+  schedule:
+    - cron: "0 2 * * *" # Every stack, every night, on main
+# A new push to a PR cancels its older run; queue and nightly runs are never cancelled
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
-  PR_NUMBER: ${{ github.event.number }} # Needed by the triggered integration tests to pull image for this PR
+  # Image tag for the triggered integration tests; queue and nightly runs have no PR number
+  PR_NUMBER: ${{ github.event.number || format('mq{0}', github.run_id) }}
 
 jobs:
+  # One flag per test job; the test jobs run only when a file they depend on changed.
+  # The nightly run sets every flag.
+  changes:
+    name: Select tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      any: ${{ github.event_name == 'schedule' || steps.filter.outputs.changes != '[]' }}
+      postgres: ${{ github.event_name == 'schedule' || steps.filter.outputs.postgres == 'true' }}
+      federation: ${{ github.event_name == 'schedule' || steps.filter.outputs.federation == 'true' }}
+      sda: ${{ github.event_name == 'schedule' || steps.filter.outputs.sda == 'true' }}
+      sync: ${{ github.event_name == 'schedule' || steps.filter.outputs.sync == 'true' }}
+      validator: ${{ github.event_name == 'schedule' || steps.filter.outputs.validator == 'true' }}
+      download: ${{ github.event_name == 'schedule' || steps.filter.outputs.download == 'true' }}
+      download-v2: ${{ github.event_name == 'schedule' || steps.filter.outputs.download-v2 == 'true' }}
+      doa: ${{ github.event_name == 'schedule' || steps.filter.outputs.doa == 'true' }}
+      sftp-inbox: ${{ github.event_name == 'schedule' || steps.filter.outputs.sftp-inbox == 'true' }}
+      charts: ${{ github.event_name == 'schedule' || steps.filter.outputs.charts == 'true' }}
+      unit-sda: ${{ github.event_name == 'schedule' || steps.code.outputs.unit-sda == 'true' }}
+      unit-download: ${{ github.event_name == 'schedule' || steps.code.outputs.unit-download == 'true' }}
+      unit-admin: ${{ github.event_name == 'schedule' || steps.code.outputs.unit-admin == 'true' }}
+      unit-validator: ${{ github.event_name == 'schedule' || steps.code.outputs.unit-validator == 'true' }}
+      unit-sftp-inbox: ${{ github.event_name == 'schedule' || steps.code.outputs.unit-sftp-inbox == 'true' }}
+      unit-doa: ${{ github.event_name == 'schedule' || steps.code.outputs.unit-doa == 'true' }}
+      lint-sda: ${{ github.event_name == 'schedule' || steps.code.outputs.lint-sda == 'true' }}
+      lint-download: ${{ github.event_name == 'schedule' || steps.code.outputs.lint-download == 'true' }}
+      lint-admin: ${{ github.event_name == 'schedule' || steps.code.outputs.lint-admin == 'true' }}
+      lint-validator: ${{ github.event_name == 'schedule' || steps.code.outputs.lint-validator == 'true' }}
+      unit: ${{ github.event_name == 'schedule' || steps.code.outputs.unit-sda == 'true' || steps.code.outputs.unit-download == 'true' || steps.code.outputs.unit-admin == 'true' || steps.code.outputs.unit-validator == 'true' || steps.code.outputs.unit-sftp-inbox == 'true' || steps.code.outputs.unit-doa == 'true' }}
+      lint: ${{ github.event_name == 'schedule' || steps.code.outputs.lint-sda == 'true' || steps.code.outputs.lint-download == 'true' || steps.code.outputs.lint-admin == 'true' || steps.code.outputs.lint-validator == 'true' }}
+    steps:
+      - name: Check out code
+        if: github.event_name != 'schedule'
+        uses: actions/checkout@v7
+
+      - uses: dorny/paths-filter@v4
+        if: github.event_name != 'schedule'
+        id: filter
+        with:
+          token: "" # git diff instead of the PR files API, which stops at 3000 files
+          predicate-quantifier: some-with-excludes
+          filters: |
+            all: &all
+              - ".github/integration/**"
+              - "!.github/integration/mirror-images.txt" # read only by check_mirror, which always runs
+              - ".github/workflows/pr_build_and_test_images.yml"
+              - "!**/*.md"
+            postgres:
+              - *all
+              - "postgresql/**"
+            federation:
+              - *all
+              - "sda/**"
+              - "rabbitmq/**"
+            sda:
+              - *all
+              - "sda/**"
+              - "postgresql/**"
+              - "rabbitmq/**"
+              - "sda-sftp-inbox/**"
+            sync:
+              - *all
+              - "sda/**"
+              - "postgresql/**"
+              - "rabbitmq/**"
+            validator:
+              - *all
+              - "sda/**"
+              - "postgresql/**"
+              - "rabbitmq/**"
+              - "sda-validator/orchestrator/**"
+            download:
+              - *all
+              - "sda/**"
+              - "postgresql/**"
+              - "sda-download/**"
+              - "Makefile"
+            download-v2:
+              - *all
+              - "sda/**"
+              - "postgresql/**"
+            doa:
+              - *all
+              - "postgresql/**"
+              - "rabbitmq/**"
+              - "sda-doa/**"
+            sftp-inbox:
+              - *all
+              - "sda-sftp-inbox/**"
+            charts:
+              - *all
+              - "charts/**"
+              - "Makefile" # k3d.sh creates the cluster with make
+              - "sda/**"
+              - "postgresql/**"
+              - "rabbitmq/**"
+              - "sda-download/**"
+              - "sda-sftp-inbox/**"
+
+      # Unit tests and lint; a separate step so these flags stay out of `any`, which gates the image builds
+      - uses: dorny/paths-filter@v4
+        if: github.event_name != 'schedule'
+        id: code
+        with:
+          token: ""
+          predicate-quantifier: some-with-excludes
+          filters: |
+            code: &code
+              - ".github/workflows/pr_build_and_test_images.yml"
+              - ".github/workflows/pr_code_tests.yml"
+              - ".github/workflows/pr_code_linter.yml"
+              - "!**/*.md"
+            unit-sda:
+              - *code
+              - "sda/**"
+              - "postgresql/initdb.d/**" # sda/internal/database/postgres/db_test.go mounts it
+            unit-download:
+              - *code
+              - "sda-download/**"
+            unit-admin:
+              - *code
+              - "sda-admin/**"
+            unit-validator:
+              - *code
+              - "sda-validator/orchestrator/**"
+            unit-sftp-inbox:
+              - *code
+              - "sda-sftp-inbox/**"
+            unit-doa:
+              - *code
+              - "sda-doa/**"
+            lint-sda:
+              - *code
+              - ".golangci.yml"
+              - "sda/**"
+            lint-download:
+              - *code
+              - ".golangci.yml"
+              - "sda-download/**"
+            lint-admin:
+              - *code
+              - ".golangci.yml"
+              - "sda-admin/**"
+            lint-validator:
+              - *code
+              - ".golangci.yml"
+              - "sda-validator/orchestrator/**"
+
   build_images:
     name: Build ${{ matrix.name }} Docker Image
+    needs:
+      - changes
+    if: needs.changes.outputs.any == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -58,7 +209,7 @@ jobs:
         run: echo "REPO_LC=${GITHUB_REPOSITORY,,}" >> $GITHUB_ENV
 
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Log in to the Github Container registry
         uses: docker/login-action@v4
@@ -72,8 +223,9 @@ jobs:
         with:
           context: ./${{ matrix.path }}
           push: true
+          provenance: false
           tags: |
-            ghcr.io/${{ env.REPO_LC }}:PR${{ github.event.number }}${{ matrix.image-tag-suffix }}
+            ghcr.io/${{ env.REPO_LC }}:PR${{ env.PR_NUMBER }}${{ matrix.image-tag-suffix }}
           labels: | # As this is a PR we set the version by the git sha
             org.opencontainers.image.title=${{ github.repository }}
             org.opencontainers.image.description=Sensitive Data Archive - ${{ matrix.name }}
@@ -96,9 +248,10 @@ jobs:
             cache-trivy-
 
       - name: Run Trivy vulnerability scanner on ${{ matrix.name }} sarif
+        if: github.event_name == 'pull_request'
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: ghcr.io/${{ env.REPO_LC }}:PR${{ github.event.number }}${{ matrix.image-tag-suffix }}
+          image-ref: ghcr.io/${{ env.REPO_LC }}:PR${{ env.PR_NUMBER }}${{ matrix.image-tag-suffix }}
           cache-dir: ${{ github.workspace }}/.cache/trivy
           format: "sarif"
           hide-progress: true
@@ -108,18 +261,21 @@ jobs:
 
       # We do this step such that the report in the Github code scanning is more clear for which image a vulnerability originates from
       - name: Append image info to sarif file
+        if: github.event_name == 'pull_request'
         run: |
-          jq '.runs[].results[].locations[].physicalLocation.artifactLocation.uri |= "ghcr.io/${{ env.REPO_LC }}:PR${{ github.event.number }}${{ matrix.image-tag-suffix }}/" + .' \
+          jq '.runs[].results[].locations[].physicalLocation.artifactLocation.uri |= "ghcr.io/${{ env.REPO_LC }}:PR${{ env.PR_NUMBER }}${{ matrix.image-tag-suffix }}/" + .' \
             results.sarif > annotated_results.sarif 
 
       - name: Upload Trivy scan results to GitHub Security tab
+        if: github.event_name == 'pull_request'
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: annotated_results.sarif
-          category: ghcr.io/${{ env.REPO_LC }}:PR${{ github.event.number }}${{ matrix.image-tag-suffix }}
+          category: ghcr.io/${{ env.REPO_LC }}:PR${{ env.PR_NUMBER }}${{ matrix.image-tag-suffix }}
 
       # Only run trivy scan with markdown output and add PR comment if PR changes the relevant file
       - uses: dorny/paths-filter@v4
+        if: github.event_name == 'pull_request'
         id: changes
         with:
           filters: |
@@ -130,17 +286,28 @@ jobs:
         if: steps.changes.outputs.changed == 'true'
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: ghcr.io/${{ env.REPO_LC }}:PR${{ github.event.number }}${{ matrix.image-tag-suffix }}
+          image-ref: ghcr.io/${{ env.REPO_LC }}:PR${{ env.PR_NUMBER }}${{ matrix.image-tag-suffix }}
           cache-dir: ${{ github.workspace }}/.cache/trivy
           format: template
           template: '@.github/trivy_report_template_markdown.tpl'
           output: trivy-results.md
+          # Same filter as the sarif scan above, so the PR comment only lists
+          # what the Security tab would flag; medium and unfixable findings
+          # otherwise repeat once per statically linked binary.
+          ignore-unfixed: true
+          severity: "CRITICAL,HIGH"
 
       - name: Generate PR comment
         if: steps.changes.outputs.changed == 'true'
         run: |
-          echo "## 🔍 Trivy Scan - ${{ matrix.name }} 🔍" > trivy-comment.md
-          cat trivy-results.md >> trivy-comment.md
+          {
+            echo "## 🔍 Trivy Scan - ${{ matrix.name }} 🔍"
+            echo "<details><summary>Critical and high findings with a fix available</summary>"
+            echo
+            cat trivy-results.md
+            echo
+            echo "</details>"
+          } > trivy-comment.md
 
       - name: Comment PR
         if: steps.changes.outputs.changed == 'true'
@@ -149,74 +316,122 @@ jobs:
           header: ${{ matrix.name }} Trivy results
           path: trivy-comment.md
 
+  check_mirror:
+    name: Check CI image mirror
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      - name: Check that the integration stacks only use mirrored images
+        run: bash .github/integration/scripts/check_mirror.sh
+
   rabbitmq_test_federated:
     needs:
+      - changes
       - build_images
+    if: needs.changes.outputs.federation == 'true'
     name: Rabbitmq federated tests
     runs-on: ubuntu-latest
     steps:
       - name: Check out code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Test rabbitmq federation
         run: docker compose -f .github/integration/rabbitmq-federation.yml run federation_test
 
   postgres_test:
     needs:
+      - changes
       - build_images
+    if: needs.changes.outputs.postgres == 'true'
     name: Postgres tests
     runs-on: ubuntu-latest
     steps:
       - name: Check out code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Test postgres
         run: docker compose -f .github/integration/postgres.yml run tests
 
+      - name: Migration timings
+        if: always()
+        run: |
+          {
+            echo "| script | runs | seconds |"
+            echo "|---|---|---|"
+            docker exec migrate cat /var/lib/postgresql/data/migration_timings.log |
+              awk '{ runs[$2]++; secs[$2]+=$3 } END { for (s in runs) print "| " s " | " runs[s] " | " secs[s] " |" }' | sort
+          } >> "$GITHUB_STEP_SUMMARY"
+
   sda_integration_test:
     name: sda ${{ matrix.storage }} integration tests
     needs:
+      - changes
       - build_images
+    if: needs.changes.outputs.sda == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
         storage: ["posix", "s3"]
+      fail-fast: false
     steps:
       - name: Check out code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+
+      - name: Pull images
+        run: bash .github/integration/scripts/compose_pull.sh .github/integration/sda-${{matrix.storage}}-integration.yml
 
       - name: Test sensitive-data-archive ${{ matrix.storage }} storage
         run: docker compose -f .github/integration/sda-${{matrix.storage}}-integration.yml run integration_test
 
+      - name: Show container state and logs
+        if: failure()
+        run: bash .github/integration/scripts/show_containers.sh
+
   sda-sync_integration_test:
     name: sda-sync integration tests
     needs:
+      - changes
       - build_images
+    if: needs.changes.outputs.sync == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Check out code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+      - name: Pull images
+        run: bash .github/integration/scripts/compose_pull.sh .github/integration/sda-sync-integration.yml
       - name: Test sda-sync
         run: docker compose -f .github/integration/sda-sync-integration.yml run integration_test
+      - name: Show container state and logs
+        if: failure()
+        run: bash .github/integration/scripts/show_containers.sh
 
   sda-validator-orchestrator_integration_test:
     name: sda-validator-orchestrator integration tests
     needs:
+      - changes
       - build_images
+    if: needs.changes.outputs.validator == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Test sda-validator-orchestrator
         # Given sda-validator-orchestrator needs to run apptainer we need to modify some apparmor restrictions to allow it
         run: |
           echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/20-apparmor-donotrestrict.conf
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           docker compose -f .github/integration/sda-validator-orchestrator-integration.yml run integration_test
+      - name: Show container state and logs
+        if: failure()
+        run: bash .github/integration/scripts/show_containers.sh
 
 
-  sda-download_integration_test: # TODO this tests is rebuilding all images, shouldnt be needed
+  sda-download_integration_test: # TODO this test rebuilds the sftp-inbox image, shouldn't be needed
     needs:
+      - changes
       - build_images
+    if: needs.changes.outputs.download == 'true'
     name: sda-download-integration ${{ matrix.storagetype }} integration tests
     runs-on: ubuntu-latest
     env:
@@ -228,12 +443,12 @@ jobs:
       fail-fast: false
     steps:
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
       - name: Check out code into the Go module directory
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Run setup scripts
         run: |
@@ -251,35 +466,50 @@ jobs:
             bash -x "$runscript";
           done
 
+      - name: Show container state and logs
+        if: failure()
+        run: bash .github/integration/scripts/show_containers.sh
+
   sda-download-v2_integration_test:
     needs:
+      - changes
       - build_images
+    if: needs.changes.outputs.download-v2 == 'true'
     name: download v2 integration tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Test download v2
         run: docker compose -f .github/integration/sda-download-v2-integration.yml run --rm integration_test
 
   sda-doa_integration_test:
     name: sda-doa ${{ matrix.storage }} integration tests
     needs:
+      - changes
       - build_images
+    if: needs.changes.outputs.doa == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
         storage: [s3, posix]
+      fail-fast: false
     steps:
       - name: Check out code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+
+      - name: Pull images
+        run: bash .github/integration/scripts/compose_pull.sh .github/integration/sda-doa-${{ matrix.storage }}-outbox.yml
 
       - name: Test sda-doa ${{ matrix.storage }} storage
         run: docker compose -f .github/integration/sda-doa-${{ matrix.storage }}-outbox.yml run integration_test
 
-  sftp-inbox_integration_test: # TODO this tests is rebuilding stfp-inbox image, shouldnt be needed
+  sftp-inbox_integration_test: # TODO this tests is rebuilding sftp-inbox image, shouldnt be needed
+    needs:
+      - changes
+    if: needs.changes.outputs.sftp-inbox == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Build image
         run: |
@@ -308,24 +538,25 @@ jobs:
 
   chart_tests:
     needs:
+      - changes
       - build_images
+    if: needs.changes.outputs.charts == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       matrix:
         deployment: ["federated", "isolated"]
-        version: ["1.32", "1.33"]
+        version: ["1.36"]
         tls: ["true", "false"]
         storage: ["posix", "s3"]
         exclude:
-          - version: "1.32"
+          - version: "1.36"
             tls: "false"
             storage: "posix"
-          - version: "1.33"
-            tls: "false"
-            storage: "posix"
+      fail-fast: false
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Helm
         uses: azure/setup-helm@v5
@@ -345,7 +576,7 @@ jobs:
 
       - name: Deploy DB
         id: deployDB
-        run: bash .github/integration/scripts/charts/deploy_charts.sh sda-db ${{ github.event.number }} ${{matrix.tls}}
+        run: bash .github/integration/scripts/charts/deploy_charts.sh sda-db ${{ env.PR_NUMBER }} ${{matrix.tls}}
       - name: debug
         if: failure() && steps.deployDB.outcome == 'failure'
         run: |
@@ -355,7 +586,7 @@ jobs:
 
       - name: Deploy MQ
         id: deployMQ
-        run: bash .github/integration/scripts/charts/deploy_charts.sh sda-mq ${{ github.event.number }} ${{matrix.tls}} ${{matrix.deployment}}
+        run: bash .github/integration/scripts/charts/deploy_charts.sh sda-mq ${{ env.PR_NUMBER }} ${{matrix.tls}} ${{matrix.deployment}}
         shell: bash
       - name: debug
         if: failure() && steps.deployMQ.outcome == 'failure'
@@ -365,7 +596,7 @@ jobs:
           kubectl logs broker-sda-mq-0
 
       - name: Deploy pipeline
-        run: bash .github/integration/scripts/charts/deploy_charts.sh sda-svc ${{ github.event.number }} ${{matrix.tls}} ${{matrix.storage}} ${{matrix.deployment}}
+        run: bash .github/integration/scripts/charts/deploy_charts.sh sda-svc ${{ env.PR_NUMBER }} ${{matrix.tls}} ${{matrix.storage}} ${{matrix.deployment}}
         shell: bash
 
       - name: Check deployment
@@ -405,3 +636,82 @@ jobs:
             sleep 1
           fi
         shell: bash
+
+  # The single check to require on main: a job skipped by its `if:` reports success,
+  # while a workflow skipped by `paths:` never reports and would block the queue.
+  # The unit tests and lint of the modules a change touches, so the merge queue waits for them too
+  code_tests:
+    name: Code tests
+    needs:
+      - changes
+    if: needs.changes.outputs.unit == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/pr_code_tests.yml
+    with:
+      sda: ${{ needs.changes.outputs.unit-sda == 'true' }}
+      download: ${{ needs.changes.outputs.unit-download == 'true' }}
+      admin: ${{ needs.changes.outputs.unit-admin == 'true' }}
+      validator: ${{ needs.changes.outputs.unit-validator == 'true' }}
+      sftp-inbox: ${{ needs.changes.outputs.unit-sftp-inbox == 'true' }}
+      doa: ${{ needs.changes.outputs.unit-doa == 'true' }}
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  linter:
+    name: Linter
+    needs:
+      - changes
+    if: needs.changes.outputs.lint == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/pr_code_linter.yml
+    with:
+      sda: ${{ needs.changes.outputs.lint-sda == 'true' }}
+      download: ${{ needs.changes.outputs.lint-download == 'true' }}
+      admin: ${{ needs.changes.outputs.lint-admin == 'true' }}
+      validator: ${{ needs.changes.outputs.lint-validator == 'true' }}
+
+  result:
+    name: PR result
+    if: always()
+    needs:
+      - changes
+      - build_images
+      - check_mirror
+      - rabbitmq_test_federated
+      - postgres_test
+      - sda_integration_test
+      - sda-sync_integration_test
+      - sda-validator-orchestrator_integration_test
+      - sda-download_integration_test
+      - sda-download-v2_integration_test
+      - sda-doa_integration_test
+      - sftp-inbox_integration_test
+      - chart_tests
+      - code_tests
+      - linter
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      # GitHub only notifies whoever last edited the cron line, and the nightly run is what
+      # catches a stack the filter wrongly skipped
+      - name: Open or update an issue when the nightly run fails
+        if: github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Nightly PR workflow run failed"
+          number=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$title" --body "The nightly run of the PR workflow failed on main: $RUN_URL"
+          fi
+
+      - name: Fail if a needed job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

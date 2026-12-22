@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -55,11 +56,6 @@ func (ts *ConfigTestSuite) SetupTest() {
 	viper.Set("broker.exchange", "testexchange")
 	viper.Set("broker.vhost", "testvhost")
 	viper.Set("broker.queue", "testqueue")
-	viper.Set("db.host", "test")
-	viper.Set("db.port", 123)
-	viper.Set("db.user", "test")
-	viper.Set("db.password", "test")
-	viper.Set("db.database", "test")
 	viper.Set("grpc.host", "reencrypt")
 	viper.Set("inbox.url", "testurl")
 	viper.Set("inbox.accesskey", "testaccess")
@@ -146,22 +142,6 @@ func (ts *ConfigTestSuite) TestMissingRequiredConfVar() {
 		}
 		viper.Set(requiredConfVar, requiredConfVarValue)
 	}
-}
-
-func (ts *ConfigTestSuite) TestConfigS3Storage() {
-	viper.Set("s3inbox.endpoint", "testurl")
-	viper.Set("s3inbox.access_key", "testaccess")
-	viper.Set("s3inbox.secret_key", "testsecret")
-	viper.Set("s3inbox.bucket", "testbucket")
-	viper.Set("s3inbox.region", "testregion")
-	config, err := NewConfig("s3inbox")
-	assert.NotNil(ts.T(), config)
-	assert.NoError(ts.T(), err)
-	assert.Equal(ts.T(), "testurl", config.S3Inbox.Endpoint)
-	assert.Equal(ts.T(), "testaccess", config.S3Inbox.AccessKey)
-	assert.Equal(ts.T(), "testsecret", config.S3Inbox.SecretKey)
-	assert.Equal(ts.T(), "testbucket", config.S3Inbox.Bucket)
-	assert.Equal(ts.T(), "testregion", config.S3Inbox.Region)
 }
 
 func (ts *ConfigTestSuite) TestConfigBroker() {
@@ -333,12 +313,6 @@ func (ts *ConfigTestSuite) TestSyncConfig() {
 	assert.Equal(ts.T(), "testuser", config.Broker.User)
 	assert.Equal(ts.T(), "testpassword", config.Broker.Password)
 	assert.Equal(ts.T(), "testqueue", config.Broker.Queue)
-	assert.NotNil(ts.T(), config.Database)
-	assert.Equal(ts.T(), "test", config.Database.Host)
-	assert.Equal(ts.T(), 123, config.Database.Port)
-	assert.Equal(ts.T(), "test", config.Database.User)
-	assert.Equal(ts.T(), "test", config.Database.Password)
-	assert.Equal(ts.T(), "test", config.Database.Database)
 	assert.NotNil(ts.T(), config.Sync)
 
 	defer os.RemoveAll(ts.pubKeyPath)
@@ -361,12 +335,6 @@ func (ts *ConfigTestSuite) TestRotateKeyConfig() {
 	assert.Equal(ts.T(), "testuser", config.Broker.User)
 	assert.Equal(ts.T(), "testpassword", config.Broker.Password)
 	assert.Equal(ts.T(), "routingtest", config.Broker.RoutingKey)
-	assert.NotNil(ts.T(), config.Database)
-	assert.Equal(ts.T(), "test", config.Database.Host)
-	assert.Equal(ts.T(), 123, config.Database.Port)
-	assert.Equal(ts.T(), "test", config.Database.User)
-	assert.Equal(ts.T(), "test", config.Database.Password)
-	assert.Equal(ts.T(), "test", config.Database.Database)
 	assert.NotNil(ts.T(), config.RotateKey)
 	assert.NotNil(ts.T(), config.RotateKey.Grpc)
 	assert.Equal(ts.T(), "reencrypt", config.RotateKey.Grpc.Host)
@@ -626,6 +594,110 @@ func (ts *ConfigTestSuite) TestConfigAuth_OIDC() {
 
 	viper.Set("oidc.provider", "http://provider:9000")
 	viper.Set("oidc.redirectUrl", "http://auth/oidc/login")
-	_, err = NewConfig("auth")
+	c, err := NewConfig("auth")
 	assert.NoError(ts.T(), err, "unexpected failure")
+	assert.Empty(ts.T(), c.Auth.OIDC.AcrValues, "no authentication context should be required by default")
+
+	// acr values are space separated in the configuration, as in the OIDC
+	// acr_values request parameter they end up in.
+	viper.Set("oidc.acrValues", "https://refeds.org/profile/mfa https://example.org/loa3")
+	c, err = NewConfig("auth")
+	assert.NoError(ts.T(), err, "unexpected failure")
+	assert.Equal(ts.T(), []string{"https://refeds.org/profile/mfa", "https://example.org/loa3"}, c.Auth.OIDC.AcrValues)
+}
+
+func (ts *ConfigTestSuite) TestLoadInboxProjectConfig_readsNestedStorageInboxKeys() {
+	// Each service loads its config.yaml into the shared global viper (mapper/api via NewConfig,
+	// ingest via config/v2). LoadInboxProjectConfig then reads it. Prove the nested storage.inbox.*
+	// block flattens to the dotted keys it reads: the seam the projectCode resolver depends on.
+	viper.Reset()
+	viper.SetConfigType("yaml")
+	cfg := "storage:\n  inbox:\n    projectCode: p11\n    projectCodeDelimiter: \"-\"\n"
+	assert.NoError(ts.T(), viper.ReadConfig(bytes.NewBufferString(cfg)))
+
+	got, err := LoadInboxProjectConfig()
+	assert.NoError(ts.T(), err)
+	assert.Equal(ts.T(), "p11", got.Code)
+	assert.Equal(ts.T(), "-", got.Delimiter)
+}
+
+func (ts *ConfigTestSuite) TestLoadInboxProjectConfig_absentSectionIsStock() {
+	// With no storage.inbox section LoadInboxProjectConfig yields the zero value, which
+	// ResolveInboxPath treats as stock SDA behavior, so deployments that omit it (e.g. the Swedish
+	// node) are unaffected.
+	viper.Reset()
+	got, err := LoadInboxProjectConfig()
+	assert.NoError(ts.T(), err)
+	assert.Equal(ts.T(), "", got.Code)
+	assert.Equal(ts.T(), "", got.Delimiter)
+}
+
+func (ts *ConfigTestSuite) TestLoadInboxProjectConfig_halfConfigured_errors() {
+	// A project code without a delimiter would silently glue code and username together
+	// ("p11username"); a delimiter without a code would be silently ignored. Both are
+	// misconfigurations that must fail at startup, not produce garbage paths at runtime.
+	viper.Reset()
+	viper.Set("storage.inbox.projectCode", "p11")
+	_, err := LoadInboxProjectConfig()
+	assert.ErrorContains(ts.T(), err, "must be set together")
+
+	viper.Reset()
+	viper.Set("storage.inbox.projectCodeDelimiter", "-")
+	_, err = LoadInboxProjectConfig()
+	assert.ErrorContains(ts.T(), err, "must be set together")
+}
+
+func (ts *ConfigTestSuite) TestLoadInboxProjectConfig_projectCodeMustBeSingleSegment() {
+	// The code prefixes ONE per-user directory name. Path separators would silently split it into
+	// multiple segments ("p11/" -> "p11/-user/..."), and whitespace or control characters produce
+	// directory names no deployment intends. Free text otherwise: codes are deployment-specific.
+	load := func(code string) error {
+		viper.Reset()
+		viper.Set("storage.inbox.projectCode", code)
+		viper.Set("storage.inbox.projectCodeDelimiter", "-")
+		_, err := LoadInboxProjectConfig()
+
+		return err
+	}
+
+	for _, bad := range []string{"p11/", "/p11", "p\\11", "p 11", "p\t11", "p\n11"} {
+		assert.ErrorContains(ts.T(), load(bad), "must not contain",
+			"project code %q should be rejected", bad)
+	}
+	for _, good := range []string{"p11", "fega-no", "P11.x"} {
+		assert.NoError(ts.T(), load(good), "project code %q should be accepted", good)
+	}
+}
+
+func (ts *ConfigTestSuite) TestNewConfig_inboxProjectMisconfig_failsStartup() {
+	// The loader's validation must propagate out of NewConfig: a half-configured inbox project
+	// section stops the service at startup instead of producing garbage paths at runtime.
+	viper.Set("storage.inbox.projectCode", "p11")
+	defer viper.Reset()
+
+	_, err := NewConfig("mapper")
+	assert.ErrorContains(ts.T(), err, "must be set together")
+}
+
+func (ts *ConfigTestSuite) TestLoadInboxProjectConfig_delimiterMustBeSeparatorCharacter() {
+	// The delimiter joins code and username into ONE inbox directory name ("p11-user"), so only the
+	// whitelisted separators "-", "_" and "." are accepted. Letters and digits would blur the
+	// code/username boundary, "/" would split the directory across two path segments, and
+	// whitespace or control characters would produce miserable directory names.
+	load := func(delimiter string) error {
+		viper.Reset()
+		viper.Set("storage.inbox.projectCode", "p11")
+		viper.Set("storage.inbox.projectCodeDelimiter", delimiter)
+		_, err := LoadInboxProjectConfig()
+
+		return err
+	}
+
+	for _, bad := range []string{"x", "Q", "1", "/", "\\", " ", "\t", "\n", "+", "★", "--", "p11"} {
+		assert.ErrorContains(ts.T(), load(bad), "not a delimiter character",
+			"delimiter %q should be rejected", bad)
+	}
+	for _, good := range []string{"-", "_", "."} {
+		assert.NoError(ts.T(), load(good), "delimiter %q should be accepted", good)
+	}
 }

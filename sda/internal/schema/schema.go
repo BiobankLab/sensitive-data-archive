@@ -43,6 +43,8 @@ func getStructName(path string) any {
 		return new(DatasetMapping)
 	case "dataset-release":
 		return new(DatasetRelease)
+	case "dataset-file-removal":
+		return new(DatasetFileRemoval)
 	case "inbox-remove":
 		return new(InboxRemove)
 	case "inbox-rename":
@@ -85,14 +87,21 @@ type DatasetDeprecate struct {
 }
 
 type DatasetMapping struct {
-	Type         string   `json:"type"`
-	DatasetID    string   `json:"dataset_id"`
-	AccessionIDs []string `json:"accession_ids"`
+	Type              string            `json:"type"`
+	DatasetID         string            `json:"dataset_id"`
+	AccessionIDs      []string          `json:"accession_ids"`
+	FileDownloadPaths map[string]string `json:"file_download_paths,omitempty"`
 }
 
 type DatasetRelease struct {
 	Type      string `json:"type"`
 	DatasetID string `json:"dataset_id"`
+}
+
+type DatasetFileRemoval struct {
+	Type        string `json:"type"`
+	DatasetID   string `json:"dataset_id"`
+	AccessionID string `json:"accession_id"`
 }
 
 type InfoError struct {

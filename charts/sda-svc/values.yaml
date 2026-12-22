@@ -14,6 +14,37 @@ global:
   tlsPath: "tls"
   jwtPath: "jwt"
 
+
+  observability:
+    # If trace exporting is desired, suggested method is OTEL_TRACES_EXPORTER: "otlp"
+    # Then OTEL_EXPORTER_OTLP_ENDPOINT should also most likely be configured which the applications export the otlp trace information, must be an OTLP/HTTP receiver, commonly port hosted on 4318, for example http://tempo.grafana:4318.
+    # See https://opentelemetry.io/docs/specs/otel/protocol/exporter/ for additional OTLP Exporter configurations.
+    # OTEL_TRACES_EXPORTER: "otlp"
+    # OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo.grafana:4318
+    #
+    # If metrics exporting is desired, suggested method is OTEL_METRICS_EXPORTER: "prometheus"
+    # OTEL_METRICS_EXPORTER: "prometheus"
+    # With the "prometheus" exporter the applications which support observability will host a Prometheus endpoint (/metrics) on
+    # host: "0.0.0.0" (configurable by OTEL_EXPORTER_PROMETHEUS_HOST), and port: 9464 (configurable by OTEL_EXPORTER_PROMETHEUS_PORT)
+    # Set additional OpenTelemetry environment variables under this scope as desired, these will be propagated to the applications.
+    # See https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/ for available environment variables
+    env: {}
+    serviceMonitor:
+      ## If true, a ServiceMonitor CR is created for a prometheus operator for all sda applications configured to be deployed
+      ## https://github.com/coreos/prometheus-operator
+      ##
+      enabled: false
+      # Note, the following labels are reserved by the helm chart, and should not be overridden
+      # "app", "chart"
+      labels: {}
+      annotations: {}
+      # Set these to override the Prometheus global scrape interval/timeout.
+      interval: ""
+      scrapeTimeout: ""
+      scheme: http
+      targetLabels: []
+      tlsConfig: {}
+
 # Name of an injected config file, located in the secretsPath
 # If the file is located in a subpath it can be set using the confFilePath
 # If no conf file is specified DB and MQ connections will be configured via ENVs
@@ -78,6 +109,17 @@ global:
     internalNamespace: ""
     ingressNamespace: ""
     ingressLabelMatch: ""
+    # @param global.networkPolicy.prometheusNamespace the namespace to allow prometheus scraping from, required if network policy creation and prometheus exporting enabled
+    prometheusNamespace: ""
+    # @param global.networkPolicy.prometheusPodLabelMatch pod labels (as a "key: value" string) of the prometheus scraper to allow ingress to, e.g. "app.kubernetes.io/name: prometheus"
+    # If empty, ingress on the prometheus ports is allowed to ALL pods in prometheusNamespace
+    prometheusPodLabelMatch: "app.kubernetes.io/name: prometheus"
+    # @param global.networkPolicy.otlpNamespace the namespace to allow otlp egress to, required if network policy creation and otlp tracing exporting enabled
+    # Note, the created network policy only allows the default OTLP ports: 4317, and 4318, if other custom ports are used, another network policy needs to be applied to allow these ports
+    otlpNamespace: ""
+    # @param global.networkPolicy.otlpPodLabelMatch pod labels (as a "key: value" string) of the OTLP receiver to allow egress to, e.g. "app.kubernetes.io/name: tempo"
+    # If empty, egress on the OTLP ports is allowed to ALL pods in otlpNamespace
+    otlpPodLabelMatch: "app.kubernetes.io/name: tempo"
 
 ## RevisionHistory
 ##  If defined, set the revisionHistoryLimit of the deployment, defaults to 3
@@ -117,48 +159,68 @@ global:
     jwtSecret:
     rbacFileSecret: ""
   archive:
-    storageType: "" # s3 or posix
-    maxObjects: null
-    maxSize: ""
     locationBrokerCacheTTL: ""
-    # The lines below are only used when storageType is "S3"
-    s3Url: ""
-    s3BucketPrefix: "archive"
-    s3Region: "us-east-1"
-    s3ChunkSize: ""
-    s3AccessKey: null
-    s3SecretKey: null
-    s3Port: 443
-    maxBuckets: 1
-    # Force plain HTTP for this S3 backend regardless of global.tls.enabled.
-    # null/unset => follows global.tls.enabled (HTTPS when mTLS on). true => HTTP.
-    disableHttps: null
-    # The lines below are only used when storageType is "posix"
-    volumePath: "/archive"
-    nfsServer: ""
-    nfsPath: ""
+
+    # Multi-endpoint list shape (chart 4.0.0+).
+    # At least one of s3 or posix must be non-empty for a backend that
+    # needs storage.
+    s3: []
+    # Example entry:
+    # - endpoint: https://storage1.example.com
+    #   port: 443
+    #   bucketPrefix: archive
+    #   region: us-east-1
+    #   accessKey: ""
+    #   secretKey: ""
+    #   chunkSize: ""
+    #   maxBuckets: 1
+    #   maxObjects: 0
+    #   maxSize: ""
+    #   writerDisabled: false
+    #   # Force plain HTTP regardless of global.tls.enabled.
+    #   disableHttps: true
+    posix: []
+    # Example entry:
+    # - path: /archive_1
+    #   maxObjects: 0
+    #   maxSize: ""
+    #   writerDisabled: false
+    #   volume:
+    #     existingClaim: ""
+    #     nfsServer: ""
+    #     nfsPath: ""
 
   backupArchive:
-    storageType: "" # s3 or posix, leave empty for no backup
-    maxObjects: null
-    maxSize: ""
     locationBrokerCacheTTL: ""
-    # The lines below are only used when storageType is "S3"
-    s3Url: ""
-    s3BucketPrefix: "backup"
-    s3Region: "us-east-1"
-    s3ChunkSize: ""
-    s3AccessKey: null
-    s3SecretKey: null
-    s3Port: 443
-    maxBuckets: 1
-    # Force plain HTTP for this S3 backend regardless of global.tls.enabled.
-    # null/unset => follows global.tls.enabled (HTTPS when mTLS on). true => HTTP.
-    disableHttps: null
-    # The lines below are only used when storageType is "posix"
-    volumePath: "/backup"
-    nfsServer: ""
-    nfsPath: ""
+
+    # Multi-endpoint list shape (chart 4.0.0+).
+    # At least one of s3 or posix must be non-empty for a backend that
+    # needs storage.
+    s3: []
+    # Example entry:
+    # - endpoint: https://storage1.example.com
+    #   port: 443
+    #   bucketPrefix: backup
+    #   region: us-east-1
+    #   accessKey: ""
+    #   secretKey: ""
+    #   chunkSize: ""
+    #   maxBuckets: 1
+    #   maxObjects: 0
+    #   maxSize: ""
+    #   writerDisabled: false
+    #   # Force plain HTTP regardless of global.tls.enabled.
+    #   disableHttps: true
+    posix: []
+    # Example entry:
+    # - path: /backup_1
+    #   maxObjects: 0
+    #   maxSize: ""
+    #   writerDisabled: false
+    #   volume:
+    #     existingClaim: ""
+    #     nfsServer: ""
+    #     nfsPath: ""
 
   auth:
     # @param jwtSecret, name of the secret holding the jwt signing key
@@ -231,6 +293,14 @@ global:
     password: ""
     port: 5432
     sslMode: "verify-full"
+    ## @param maxIdleConnections, Sets the maximum number of connections in the idle connection pool, if set to <= 0 no idle connections are retained.
+    maxIdleConnections: 2
+    ## @param maxOpenConnections, Sets the maximum number of open connections to the database, set to <= 0 for unlimited
+    maxOpenConnections: 20
+    ## @param connectionMaxIdleTime, Sets the maximum amount of time a connection may be idle, set to <= 0 for unlimited. Expects a go time.Duration parsable string
+    connectionMaxIdleTime: "5m"
+    ## @param connectionMaxLifeTime, Sets the maximum amount of time a connection may be reused, set to <= 0 for unlimited. Expects a go time.Duration parsable string
+    connectionMaxLifeTime: "0"
 
   doa:
     enabled: false
@@ -248,6 +318,7 @@ global:
       s3Bucket: ""
       s3AccessKey: null
       s3SecretKey: null
+      autoCreateQueue: true
     servicePort: 443
     envFile: env
 
@@ -365,10 +436,15 @@ global:
     jwkPath: "/jwk"
     id: ""
     secret: ""
+    # @param global.oidc.acrValues space separated authentication context class references, one of which the login must have been made with, e.g. "https://refeds.org/profile/mfa" to enforce two factor authentication (optional)
+    acrValues: ""
     # @param global.oidc.jwtSecret name of k8s secret containing JWT public keys for token verification (optional)
     jwtSecret: ""
 
   s3Inbox:
+    # Force plain HTTP for the s3inbox backend regardless of global.tls.enabled.
+    # null/unset => follows global.tls.enabled (HTTPS when mTLS on). true => HTTP.
+    disableHttps: null
     url: ""
     port: 443
     bucket: "inbox"
@@ -378,54 +454,91 @@ global:
     readyPath: ""
 
   inbox:
-    storageType: ""
-  # These lines below are only used with posix
-    volumePath: "/inbox"
-    nfsServer: ""
-    nfsPath: ""
-    existingClaim: ""
-  # These lines below are only used with s3
-    s3Url: ""
-    s3BucketPrefix: "inbox"
-    s3AccessKey: null
-    s3SecretKey: null
-    s3Port: 443
-    s3Region: ""
-    # Force plain HTTP for the S3 inbox backend regardless of global.tls.enabled.
-    # null/unset => follows global.tls.enabled (HTTPS when mTLS on). true => HTTP.
-    disableHttps: null
+    locationBrokerCacheTTL: ""
+
+    # Multi-endpoint list shape (chart 4.0.0+).
+    # At least one of s3 or posix must be non-empty for a backend that
+    # needs storage.
+    s3: []
+    # Example entry:
+    # - endpoint: https://storage1.example.com
+    #   port: 443
+    #   bucketPrefix: inbox
+    #   region: us-east-1
+    #   accessKey: ""
+    #   secretKey: ""
+    #   chunkSize: ""
+    #   maxBuckets: 1
+    #   maxObjects: 0
+    #   maxSize: ""
+    #   writerDisabled: false
+    #   # Force plain HTTP regardless of global.tls.enabled.
+    #   disableHttps: true
+    posix: []
+    # Example entry:
+    # - path: /inbox_1
+    #   maxObjects: 0
+    #   maxSize: ""
+    #   writerDisabled: false
+    #   volume:
+    #     existingClaim: ""
+    #     nfsServer: ""
+    #     nfsPath: ""
 
   reencrypt:
     host: ""
     port: 50051
+    # @param global.reencrypt.timeout The amount of seconds the clients of reencrypt will wait before timing out a call
     timeout: 5
 
   sync:
+    # @param global.sync.enabled If the sync service is to be enabled and deployed
+    enabled: false
     api:
       pass: ""
       user: ""
     brokerQueue: ""
+    # @param global.sync.centerPrefix Only sync datasets which has this prefix in the accession, if not set all datasets will be synced
     centerPrefix: ""
     destination:
-      s3Url: ""
-      s3Port: 443
-      s3AccessKey: ""
-      s3SecretKey: ""
-      s3BucketPrefix: "sync"
-      s3Region: "us-east-1"
-      s3ChunkSize: ""
       locationBrokerCacheTTL: ""
-      maxBuckets: 1
-      maxObjects: null
-      maxSize: ""
-      # Force plain HTTP for the S3 sync destination regardless of global.tls.enabled.
-      # null/unset => follows global.tls.enabled (HTTPS when mTLS on). true => HTTP.
-      disableHttps: null
+
+      # Multi-endpoint list shape (chart 4.0.0+).
+      # At least one of s3 or posix must be non-empty for a backend that
+      # needs storage.
+      s3: []
+      # Example entry:
+      # - endpoint: https://storage1.example.com
+      #   port: 443
+      #   bucketPrefix: sync
+      #   region: us-east-1
+      #   accessKey: ""
+      #   secretKey: ""
+      #   chunkSize: ""
+      #   maxBuckets: 1
+      #   maxObjects: 0
+      #   maxSize: ""
+      #   writerDisabled: false
+      #   # Force plain HTTP regardless of global.tls.enabled.
+      #   disableHttps: true
+      posix: []
+      # Example entry:
+      # - path: /sync_1
+      #   maxObjects: 0
+      #   maxSize: ""
+      #   writerDisabled: false
+      #   volume:
+      #     existingClaim: ""
+      #     nfsServer: ""
+      #     nfsPath: ""
     remote:
-      host: ""
-      port: ""
-      password: ""
+      # @param global.sync.remote.url The URL to an http endpoint which is to get notifications about datasets being synced, if not set no http sync notifications will be sent.
+      # Example: https://synt.to.here:1234/dataset_sync
+      url: ""
+      # @param global.sync.remote.user Username to be used for HTTP basic auth on requests to remote.url, if not set basic auth will not be used when sending http notifications.
       user: ""
+      # @param global.sync.remote.password Password to be used for HTTP basic auth on requests to remote.url, if not set basic auth will not be used when sending http notifications.
+      password: ""
 
 ##################################
 # service specific credentials
@@ -461,6 +574,12 @@ credentials:
     mqPassword: ""
 
   ingest:
+    sourceQueue: "ingest"
+    ## @param ingest.sourceQueue
+    ## Name of the queue the ingest service consumes ingest triggers from
+    archivedQueue: "archived"
+    ## @param ingest.archivedQueue
+    ## Name of the queue the ingest produces archived messages to
     dbUser: ""
     dbPassword: ""
     mqUser: ""
@@ -660,7 +779,7 @@ downloadV2:
     httpGet:
       path: /health/live
       port: download-v2
-      scheme: HTTP
+      scheme: HTTPS
     initialDelaySeconds: 10
     periodSeconds: 30
     timeoutSeconds: 5
@@ -668,7 +787,7 @@ downloadV2:
     httpGet:
       path: /health/ready
       port: download-v2
-      scheme: HTTP
+      scheme: HTTPS
     periodSeconds: 10
     timeoutSeconds: 9
   resources:

@@ -13,9 +13,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/neicnordic/sensitive-data-archive/internal/database"
 	"github.com/neicnordic/sensitive-data-archive/internal/storage/v2/locationbroker"
 	"github.com/neicnordic/sensitive-data-archive/internal/storage/v2/storageerrors"
+	"github.com/neicnordic/sensitive-data-archive/mocks"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
@@ -189,7 +189,7 @@ func (ts *WriterTestSuite) SetupSuite() {
 	ts.s3Mock2.buckets = map[string]map[string]string{}
 	ts.s3Mock2.server = httptest.NewServer(http.HandlerFunc(ts.s3Mock2.handler))
 
-	if err := os.WriteFile(filepath.Join(ts.configDir, "config.yaml"), []byte(fmt.Sprintf(`
+	err := os.WriteFile(filepath.Join(ts.configDir, "config.yaml"), []byte(fmt.Sprintf(`
 storage:
   test:
     s3:
@@ -211,7 +211,8 @@ storage:
       max_size: 5kb
       max_buckets: 3
       bucket_prefix: bucket_in_2-
-`, ts.s3Mock1.server.URL, ts.s3Mock2.server.URL)), 0600); err != nil {
+`, ts.s3Mock1.server.URL, ts.s3Mock2.server.URL)), 0600)
+	if err != nil {
 		ts.FailNow(err.Error())
 	}
 
@@ -334,7 +335,7 @@ func (ts *WriterTestSuite) TestRemoveFile_InvalidLocation() {
 
 func (ts *WriterTestSuite) TestWriteFile_NoMockLocationBroker_FirstBucketFull() {
 	content := "test file 2"
-	lb, err := locationbroker.NewLocationBroker(&notImplementedDatabase{}, locationbroker.CacheTTL(0))
+	lb, err := locationbroker.NewLocationBroker(&mocks.MockDatabase{}, locationbroker.CacheTTL(0))
 	ts.NoError(err)
 
 	ts.s3Mock1.buckets["bucket_in_1-1"] = map[string]string{
@@ -365,34 +366,159 @@ func (ts *WriterTestSuite) TestWriteFile_NoMockLocationBroker_FirstBucketFull() 
 	ts.Equal(fmt.Sprintf("%s/bucket_in_1-2", ts.s3Mock1.server.URL), location)
 }
 
-type notImplementedDatabase struct {
+// fillAllEndpoints fills every configured endpoint to its limits: it puts
+// max_buckets (3) prefixed buckets on both mock endpoints and makes the
+// broker report each of them at more than max_objects (10 and 5), so
+// findActiveBucket returns ErrorNoFreeBucket for both endpoints. The
+// expectations are deliberately not `.Once()` — the same locations are
+// looked up both while constructing the writer and while writing.
+func (ts *WriterTestSuite) fillAllEndpoints(broker *mockLocationBroker) {
+	ts.s3Mock1.buckets = map[string]map[string]string{}
+	ts.s3Mock2.buckets = map[string]map[string]string{}
+
+	for i := 1; i <= 3; i++ {
+		bucket1 := fmt.Sprintf("bucket_in_1-%d", i)
+		bucket2 := fmt.Sprintf("bucket_in_2-%d", i)
+		ts.s3Mock1.buckets[bucket1] = make(map[string]string)
+		ts.s3Mock2.buckets[bucket2] = make(map[string]string)
+		broker.On("GetObjectCount", fmt.Sprintf("%s/%s", ts.s3Mock1.server.URL, bucket1)).Return(11, nil)
+		broker.On("GetObjectCount", fmt.Sprintf("%s/%s", ts.s3Mock2.server.URL, bucket2)).Return(11, nil)
+	}
 }
 
-func (m *notImplementedDatabase) GetSizeAndObjectCountOfLocation(_ context.Context, _ string) (uint64, uint64, error) {
-	panic("function not expected to be called in unit tests")
+// TestNewWriter_AllEndpointsFull_KeepsWriterUsable covers the first half of
+// #2546. When every endpoint reports ErrorNoFreeBucket the endpoints are
+// still appended to configuredEndpoints so WriteFile can roll over to them
+// once space frees up, but activeEndpoint was only assigned on the success
+// path. The `len(configuredEndpoints) == 0` guard then passed and NewWriter
+// returned a writer with a nil activeEndpoint, which the next WriteFile
+// dereferenced. NewWriter must keep the writer usable — a full backend is a
+// temporary condition and must not stop the service from starting — while
+// leaving activeEndpoint set so nothing dereferences nil.
+func (ts *WriterTestSuite) TestNewWriter_AllEndpointsFull_KeepsWriterUsable() {
+	broker := &mockLocationBroker{}
+	broker.On("RegisterSizeAndCountFinderFunc").Return().Once()
+	ts.fillAllEndpoints(broker)
+
+	writer, err := NewWriter(context.TODO(), "test", broker)
+	ts.NoError(err, "a full backend is temporary and must not stop the service from starting")
+	ts.Require().NotNil(writer)
+
+	ts.NotNil(writer.activeEndpoint, "activeEndpoint must be set even when every endpoint is full, WriteFile dereferences it")
+	ts.Len(writer.configuredEndpoints, 2, "full endpoints must stay configured so WriteFile can roll over once space frees up")
 }
 
-func (m *notImplementedDatabase) GetUploadedSubmissionFilePathAndLocation(_ context.Context, _, _ string) (string, string, error) {
-	panic("function not expected to be called in unit tests")
-}
-func (m *notImplementedDatabase) GetArchiveLocation(_ string) (string, error) {
-	panic("function not expected to be called in unit tests")
-}
-func (m *notImplementedDatabase) GetArchivePathAndLocation(_ string) (string, string, error) {
-	panic("function not expected to be called in unit tests")
-}
-func (m *notImplementedDatabase) GetMappingData(_ string) (*database.MappingData, error) {
-	panic("function not expected to be called in unit tests")
+// TestWriteFile_AllEndpointsFull_FromStart is the write-time consequence of
+// the nil activeEndpoint above: the writer is built while every endpoint is
+// already full, and the first write panicked in getS3Client. It must return
+// ErrorNoFreeBucket instead.
+func (ts *WriterTestSuite) TestWriteFile_AllEndpointsFull_FromStart() {
+	broker := &mockLocationBroker{}
+	broker.On("RegisterSizeAndCountFinderFunc").Return().Once()
+	ts.fillAllEndpoints(broker)
+
+	writer, err := NewWriter(context.TODO(), "test", broker)
+	ts.Require().NoError(err)
+
+	var location string
+	ts.Require().NotPanics(func() {
+		location, err = writer.WriteFile(context.TODO(), "test_file_1.txt", bytes.NewReader([]byte("test file 1")))
+	})
+
+	ts.ErrorIs(err, storageerrors.ErrorNoFreeBucket)
+	ts.Empty(location)
 }
 
-func (m *notImplementedDatabase) GetSubmissionLocation(_ context.Context, _ string) (string, error) {
-	panic("function not expected to be called in unit tests")
+// TestWriteFile_AllEndpointsBecomeFull covers the second half of #2546: the
+// writer started with a free bucket, but by the time it writes every
+// endpoint is full. The rollover loop `continue`s past each endpoint on
+// ErrorNoFreeBucket and ends with activeBucket still empty, and nothing
+// checked it, so the upload ran with Bucket: aws.String("").
+func (ts *WriterTestSuite) TestWriteFile_AllEndpointsBecomeFull() {
+	ts.Require().NotNil(ts.writer.activeEndpoint, "writer starts out with an active endpoint")
+	ts.fillAllEndpoints(ts.locationBrokerMock)
+
+	location, err := ts.writer.WriteFile(context.TODO(), "test_file_1.txt", bytes.NewReader([]byte("test file 1")))
+
+	ts.ErrorIs(err, storageerrors.ErrorNoFreeBucket)
+	ts.Empty(location)
+	ts.NotContains(ts.s3Mock1.buckets, "", "nothing may be uploaded to an empty bucket name")
+	ts.NotContains(ts.s3Mock2.buckets, "", "nothing may be uploaded to an empty bucket name")
 }
 
-func (m *notImplementedDatabase) IsFileInDataset(_ context.Context, _ string) (bool, error) {
-	panic("function not expected to be called in unit tests")
+// TestFindActiveBucket_NoLimits checks that an endpoint without max_objects and max_size never asks the
+// location broker, whose database lookup can take minutes on a large sda.files (#2695).
+func (ts *WriterTestSuite) TestFindActiveBucket_NoLimits() {
+	endpoint := &endpointConfig{
+		AccessKey:    "access_key1",
+		SecretKey:    "secret_key1",
+		Region:       "us-east-1",
+		Endpoint:     ts.s3Mock1.server.URL,
+		DisableHTTPS: true,
+		BucketPrefix: "bucket_in_1-",
+	}
+	broker := &mockLocationBroker{}
+	// NewWriter in SetupTest already created bucket_in_1-1
+	ts.s3Mock1.buckets = map[string]map[string]string{}
+
+	bucket, err := endpoint.findActiveBucket(context.TODO(), "test", broker)
+	ts.NoError(err)
+	ts.Equal("bucket_in_1-1", bucket, "the first bucket is created when none exists")
+	ts.Contains(ts.s3Mock1.buckets, "bucket_in_1-1")
+
+	ts.s3Mock1.buckets["bucket_in_1-2"] = map[string]string{}
+	bucket, err = endpoint.findActiveBucket(context.TODO(), "test", broker)
+	ts.NoError(err)
+	ts.Equal("bucket_in_1-1", bucket)
+
+	broker.AssertNotCalled(ts.T(), "GetObjectCount", mock.Anything)
+	broker.AssertNotCalled(ts.T(), "GetSize", mock.Anything)
 }
 
-func (m *notImplementedDatabase) CancelFile(_ context.Context, _, _ string) error {
-	panic("function not expected to be called in unit tests")
+// TestFindActiveBucket_OnlyMaxObjects checks that the size is not looked up when max_size is not set.
+func (ts *WriterTestSuite) TestFindActiveBucket_OnlyMaxObjects() {
+	endpoint := &endpointConfig{
+		AccessKey:    "access_key1",
+		SecretKey:    "secret_key1",
+		Region:       "us-east-1",
+		Endpoint:     ts.s3Mock1.server.URL,
+		DisableHTTPS: true,
+		BucketPrefix: "bucket_in_1-",
+		MaxObjects:   10,
+	}
+	ts.s3Mock1.buckets["bucket_in_1-1"] = map[string]string{}
+	ts.s3Mock1.buckets["bucket_in_1-2"] = map[string]string{}
+	broker := &mockLocationBroker{}
+	broker.On("GetObjectCount", fmt.Sprintf("%s/bucket_in_1-1", ts.s3Mock1.server.URL)).Return(10, nil).Once()
+	broker.On("GetObjectCount", fmt.Sprintf("%s/bucket_in_1-2", ts.s3Mock1.server.URL)).Return(9, nil).Once()
+
+	bucket, err := endpoint.findActiveBucket(context.TODO(), "test", broker)
+	ts.NoError(err)
+	ts.Equal("bucket_in_1-2", bucket)
+	broker.AssertExpectations(ts.T())
+	broker.AssertNotCalled(ts.T(), "GetSize", mock.Anything)
+}
+
+// TestFindActiveBucket_OnlyMaxSize checks that the object count is not looked up when max_objects is not set.
+func (ts *WriterTestSuite) TestFindActiveBucket_OnlyMaxSize() {
+	endpoint := &endpointConfig{
+		AccessKey:    "access_key1",
+		SecretKey:    "secret_key1",
+		Region:       "us-east-1",
+		Endpoint:     ts.s3Mock1.server.URL,
+		DisableHTTPS: true,
+		BucketPrefix: "bucket_in_1-",
+		maxSizeBytes: 100,
+	}
+	ts.s3Mock1.buckets["bucket_in_1-1"] = map[string]string{}
+	ts.s3Mock1.buckets["bucket_in_1-2"] = map[string]string{}
+	broker := &mockLocationBroker{}
+	broker.On("GetSize", fmt.Sprintf("%s/bucket_in_1-1", ts.s3Mock1.server.URL)).Return(100, nil).Once()
+	broker.On("GetSize", fmt.Sprintf("%s/bucket_in_1-2", ts.s3Mock1.server.URL)).Return(99, nil).Once()
+
+	bucket, err := endpoint.findActiveBucket(context.TODO(), "test", broker)
+	ts.NoError(err)
+	ts.Equal("bucket_in_1-2", bucket)
+	broker.AssertExpectations(ts.T())
+	broker.AssertNotCalled(ts.T(), "GetObjectCount", mock.Anything)
 }

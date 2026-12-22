@@ -28,6 +28,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,10 +68,10 @@ var command = &cobra.Command{
 
 func init() {
 	viper.SetConfigName("config")
-
+	viper.AddConfigPath(".")
+	viper.SetConfigType("yaml")
 	viper.AutomaticEnv()
 	viper.SetEnvKeyReplacer(strings.NewReplacer("-", "_", ".", "_"))
-	viper.SetConfigType("yaml")
 
 	command.Flags().String("config-path", ".", "Set the path viper will look for the config file at")
 	command.Flags().String("config-file", "", "Set the direct path to the config file")
@@ -121,7 +122,8 @@ func Load() error {
 	}
 
 	if err := viper.ReadInConfig(); err != nil {
-		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
+		var configFileNotFoundError viper.ConfigFileNotFoundError
+		if !errors.As(err, &configFileNotFoundError) {
 			return fmt.Errorf("failed to read config file: %w", err)
 		}
 	}
@@ -153,7 +155,22 @@ func Load() error {
 		logLevel = log.TraceLevel
 	}
 	log.SetLevel(logLevel)
+	_ = slog.SetLogLoggerLevel(slogLogLevelFromString(stringLevel))
 	log.Infof("Setting log level to '%s'", stringLevel)
 
 	return nil
+}
+
+func slogLogLevelFromString(level string) slog.Level {
+	switch strings.ToLower(level) {
+	case "error", "fatal", "panic":
+		return slog.LevelError
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "info":
+		return slog.LevelInfo
+	default:
+		// "debug", "trace", and unknown level -> Debug level
+		return slog.LevelDebug
+	}
 }

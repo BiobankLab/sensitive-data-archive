@@ -4,27 +4,39 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
-	"github.com/neicnordic/sensitive-data-archive/internal/broker"
+	mapperconf "github.com/neicnordic/sensitive-data-archive/cmd/mapper/config"
+	broker "github.com/neicnordic/sensitive-data-archive/internal/broker/v2"
+	"github.com/neicnordic/sensitive-data-archive/internal/broker/v2/rabbitmq"
 	"github.com/neicnordic/sensitive-data-archive/internal/config"
+	configv2 "github.com/neicnordic/sensitive-data-archive/internal/config/v2"
 	"github.com/neicnordic/sensitive-data-archive/internal/database"
+	"github.com/neicnordic/sensitive-data-archive/internal/database/postgres"
 	"github.com/neicnordic/sensitive-data-archive/internal/helper"
 	"github.com/neicnordic/sensitive-data-archive/internal/schema"
 	"github.com/neicnordic/sensitive-data-archive/internal/storage/v2"
 	"github.com/neicnordic/sensitive-data-archive/internal/storage/v2/locationbroker"
-	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/neicnordic/sensitive-data-archive/pkg/observability"
 	log "github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel/attribute"
 )
 
-var db *database.SDAdb
-var inboxWriter storage.Writer
-var mqBroker *broker.AMQPBroker
+type mapper struct {
+	db          database.Database
+	inboxWriter storage.Writer
+	broker      broker.Broker
+	inboxConfig helper.InboxProjectConfig
+	schemaPath  string
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -34,203 +46,418 @@ func main() {
 func run() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-
-	var err error
-	conf, err := config.NewConfig("mapper")
+	err := configv2.Load()
 	if err != nil {
-		return fmt.Errorf("failed to load config, due to: %v", err)
+		return fmt.Errorf("failed to load config: %v", err)
 	}
 
-	db, err = database.NewSDAdb(conf.Database)
+	shutdown, err := observability.SetupOTelSDK(ctx, "sda-mapper")
+	if err != nil {
+		return fmt.Errorf("failed to setup OTel SDK: %v", err)
+	}
+	defer func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if err := shutdown(shutdownCtx); err != nil {
+			slog.Error("failed to shutdown OTel SDK", "err", err)
+		}
+		shutdownCancel()
+	}()
+
+	ctx, startupSpan := observability.StartSpan(ctx, "start up")
+	defer startupSpan.End()
+
+	app := &mapper{
+		db:          nil,
+		inboxWriter: nil,
+		broker:      nil,
+		inboxConfig: helper.InboxProjectConfig{},
+		schemaPath:  mapperconf.SchemaPath(),
+	}
+
+	app.inboxConfig, err = config.LoadInboxProjectConfig()
+	if err != nil {
+		return fmt.Errorf("failed to load inbox project config: %v", err)
+	}
+
+	app.db, err = postgres.NewPostgresSQLDatabase(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to initialize sda db, due to: %v", err)
 	}
-	defer db.Close()
-	if db.Version < 23 {
-		return errors.New("database schema v23 is required")
+	defer func() {
+		if err := app.db.Close(); err != nil {
+			slog.Error("failed to close database", slog.Any("error", err))
+		}
+	}()
+	if dbSchemaVersion, err := app.db.SchemaVersion(); err != nil || dbSchemaVersion < 29 {
+		return errors.Join(errors.New("database schema v29 is required"), err)
 	}
 
-	mqBroker, err = broker.NewMQ(conf.Broker)
+	app.broker, err = rabbitmq.NewRabbitMQBroker(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to initialize mq broker, due to: %v", err)
 	}
 	defer func() {
-		if mqBroker == nil {
+		if app.broker == nil {
 			return
 		}
-		if mqBroker.Channel != nil {
-			if err := mqBroker.Channel.Close(); err != nil {
-				log.Errorf("failed to close mq broker channel due to: %v", err)
-			}
-		}
-		if mqBroker.Connection != nil {
-			if err := mqBroker.Connection.Close(); err != nil {
-				log.Errorf("failed to close mq broker connection due to: %v", err)
-			}
+		if err := app.broker.Close(); err != nil {
+			slog.Error("could not close broker", "error", err)
 		}
 	}()
 
-	lb, err := locationbroker.NewLocationBroker(db)
+	lb, err := locationbroker.NewLocationBroker(app.db)
 	if err != nil {
 		return fmt.Errorf("failed to initialize location broker, due to: %v", err)
 	}
-	inboxWriter, err = storage.NewWriter(ctx, "inbox", lb)
+	app.inboxWriter, err = storage.NewWriter(ctx, "inbox", lb)
 	if err != nil {
 		return fmt.Errorf("failed to initialize inbox writer, due to: %v", err)
 	}
 
-	log.Info("Starting mapper service")
 	consumeErr := make(chan error, 1)
 	go func() {
-		consumeErr <- startConsumer(ctx)
+		consumeErr <- app.broker.Subscribe(ctx, mapperconf.SourceQueue(), app.handleMessage)
 	}()
+	slog.Info("mapper service started")
 
 	sigc := make(chan os.Signal, 1)
 	signal.Notify(sigc, os.Interrupt, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+	startupSpan.End()
 
 	select {
-	case <-sigc:
-	case err := <-mqBroker.Connection.NotifyClose(make(chan *amqp.Error)):
-		return err
-	case err := <-mqBroker.Channel.NotifyClose(make(chan *amqp.Error)):
-		return err
+	case sig := <-sigc:
+		slog.Info("received signal, shutting down gracefully", "signal", sig)
+		cancel()
+
+		// Subscribe returns once the handler that was running has finished
+		// and acked its message; broker.shutdown_grace cancels the handler's
+		// context after that long, but the handler decides when it returns.
+		// A second signal skips the wait.
+		select {
+		case err := <-consumeErr:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("consumer failure during shutdown", slog.Any("error", err))
+			}
+		case sig := <-sigc:
+			slog.Warn("received a second signal, not waiting for the running handler", slog.String("signal", sig.String()))
+		}
+
+		return nil
 	case err := <-consumeErr:
-		return err
-	}
+		if !errors.Is(err, context.Canceled) {
+			slog.Error("consumer failure", slog.Any("error", err), slog.String("source-queue", mapperconf.SourceQueue()))
+			cancel()
 
-	return nil
-}
-func startConsumer(ctx context.Context) error {
-	messages, err := mqBroker.GetMessages(mqBroker.Conf.Queue)
-	if err != nil {
-		return fmt.Errorf("failed to get message from mq (error: %v)", err)
-	}
+			return err
+		}
 
-	for delivered := range messages {
-		handleMessage(ctx, delivered)
+		return nil
 	}
-
-	return nil
 }
 
-func handleMessage(ctx context.Context, delivered amqp.Delivery) {
+func (app *mapper) handleMessage(ctx context.Context, message *broker.Message) ([]func(), error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	log.Debugf("received a message: %s", delivered.Body)
-	schemaType, err := schemaFromDatasetOperation(delivered.Body)
-	if err != nil {
-		log.Errorf("%s", err.Error())
-		if err := delivered.Ack(false); err != nil {
-			log.Errorf("failed to ack message: %v", err)
-		}
-		if err := mqBroker.SendMessage(delivered.CorrelationId, mqBroker.Conf.Exchange, "error", delivered.Body); err != nil {
-			log.Errorf("failed to send error message: %v", err)
-		}
+	ctx, span := observability.StartSpan(ctx, "handleMessage", attribute.String("message-key", message.Key))
+	defer span.End()
 
-		return
+	operation, err := datasetOperationFromMessage(message.Body)
+	if err != nil {
+		span.Error("could not derive schema from message", err)
+
+		// send message to error queue and do not requeue
+		return []func(){app.errorQueue(ctx, message, "could not derive schema from message")}, nil
 	}
 
-	err = schema.ValidateJSON(fmt.Sprintf("%s/%s.json", mqBroker.Conf.SchemasPath, schemaType), delivered.Body)
-	if err != nil {
-		log.Errorf("validation of incoming message (%s) failed, reason: %v ", schemaType, err)
-		if err := delivered.Ack(false); err != nil {
-			log.Errorf("failed acking canceled work, reason: %v", err)
-		}
+	switch operation {
+	case "mapping":
+		return app.handleMapping(ctx, message)
+	case "release":
+		return app.handleRelease(ctx, message)
+	case "deprecate":
+		return app.handleDeprecate(ctx, message)
+	case "file_removal":
+		return app.handleFileRemoval(ctx, message)
+	default:
+		return []func(){app.errorQueue(ctx, message, "unknown operation type")}, nil
+	}
+}
 
-		return
+func (app *mapper) handleMapping(ctx context.Context, message *broker.Message) ([]func(), error) {
+	ctx, span := observability.StartSpan(ctx, "handleMapping")
+	defer span.End()
+
+	if err := schema.ValidateJSON(fmt.Sprintf("%s/dataset-mapping.json", app.schemaPath), message.Body); err != nil {
+		span.Error("incoming message validation failed", err)
+
+		// send message to error queue and do not requeue
+		return []func(){app.errorQueue(ctx, message, "incoming message validation failed")}, nil
 	}
 
 	var mappings schema.DatasetMapping
-	// we unmarshal the message in the validation step so this is safe to do
-	_ = json.Unmarshal(delivered.Body, &mappings)
+	if err := json.Unmarshal(message.Body, &mappings); err != nil {
+		span.Error("failed to unmarshal incoming message", err)
 
-	switch mappings.Type {
-	case "mapping":
-		log.Debug("mapping type operation, mapping files to dataset")
-		if err := db.MapFilesToDataset(mappings.DatasetID, mappings.AccessionIDs); err != nil {
-			log.Errorf("failed to map files to dataset, dataset-id: %s, reason: %v", mappings.DatasetID, err)
-
-			// Nack message so the server gets notified that something is wrong and requeue the message
-			if err := delivered.Nack(false, true); err != nil {
-				log.Errorf("failed to Nack message, reason: (%v)", err)
-			}
-
-			return
-		}
-
-		for _, aID := range mappings.AccessionIDs {
-			log.Debugf("Mapped file to dataset (correlation-id: %s, datasetid: %s, accessionid: %s)", delivered.CorrelationId, mappings.DatasetID, aID)
-			fileMappingData, err := db.GetMappingData(aID)
-			if err != nil {
-				log.Errorf("failed to get file info for file with stable ID: %s, can not remove file from inbox", aID)
-
-				continue
-			}
-
-			if fileMappingData == nil || fileMappingData.SubmissionLocation == "" {
-				log.Errorf("failed to find submission location for file with stable ID: %s, can not remove file from inbox", aID)
-
-				continue
-			}
-
-			unanonymizedSubmissionFilePath := helper.UnanonymizeFilepath(fileMappingData.SubmissionFilePath, fileMappingData.User)
-			if err := inboxWriter.RemoveFile(ctx, fileMappingData.SubmissionLocation, unanonymizedSubmissionFilePath); err != nil {
-				log.Errorf("removal of file id: %s at location: %s, path: %s failed, reason: %v", fileMappingData.FileID, fileMappingData.SubmissionLocation, unanonymizedSubmissionFilePath, err)
-			}
-		}
-
-		if err := db.UpdateDatasetEvent(mappings.DatasetID, "registered", string(delivered.Body)); err != nil {
-			log.Errorf("failed to set dataset status for dataset: %s", mappings.DatasetID)
-			if err = delivered.Nack(false, false); err != nil {
-				log.Errorf("failed to Nack message, reason: (%s)", err.Error())
-			}
-
-			return
-		}
-	case "release":
-		log.Debug("release type operation, marking dataset as released")
-		if err := db.UpdateDatasetEvent(mappings.DatasetID, "released", string(delivered.Body)); err != nil {
-			log.Errorf("failed to set dataset status for dataset: %s", mappings.DatasetID)
-			if err = delivered.Nack(false, false); err != nil {
-				log.Errorf("failed to Nack message, reason: (%s)", err.Error())
-			}
-
-			return
-		}
-
-		log.Debug("Forward message to \"foam_integration\" queue")
-		if err := mqBroker.SendMessage(delivered.CorrelationId, mqBroker.Conf.Exchange, "foam_integration", delivered.Body); err != nil {
-			log.Errorln("We need to fix this resend stuff ...")
-		}
-	case "deprecate":
-		log.Debug("deprecate type operation, marking dataset as deprecated")
-		if err := db.UpdateDatasetEvent(mappings.DatasetID, "deprecated", string(delivered.Body)); err != nil {
-			log.Errorf("failed to set dataset status for dataset: %s", mappings.DatasetID)
-			if err = delivered.Nack(false, false); err != nil {
-				log.Errorf("failed to Nack message, reason: (%s)", err.Error())
-			}
-
-			return
-		}
-	default:
-		log.Errorf("unknown mapping type, %s", mappings.Type)
-		if err := delivered.Ack(false); err != nil {
-			log.Errorf("failed to ack message: %v", err)
-		}
-		if err := mqBroker.SendMessage(delivered.CorrelationId, mqBroker.Conf.Exchange, "error", delivered.Body); err != nil {
-			log.Errorf("failed to send error message: %v", err)
-		}
-
-		return
+		// send message to error queue and do not requeue
+		return []func(){app.errorQueue(ctx, message, "failed to unmarshal incoming message")}, nil
 	}
 
-	if err := delivered.Ack(false); err != nil {
-		log.Errorf("failed to Ack message, reason: (%v)", err)
+	tx, err := app.db.BeginTransaction(ctx)
+	if err != nil {
+		span.Warn("failed to begin transaction", slog.Any("error", err))
+
+		return nil, err
 	}
+	defer func() {
+		if err := tx.Rollback(); err != nil {
+			span.Error("failed to rollback transaction", err)
+		}
+	}()
+
+	var filesToCleanFromInbox []*database.MappingData
+
+	for _, fileAccession := range mappings.AccessionIDs {
+		var fileDownloadPath *string
+
+		if mappings.FileDownloadPaths != nil {
+			if v, ok := mappings.FileDownloadPaths[fileAccession]; ok && v != "" {
+				fileDownloadPath = &v
+			}
+		}
+
+		span.Debug("mapping file to dataset",
+			slog.String("dataset-id", mappings.DatasetID),
+			slog.String("file-accession", fileAccession),
+			slog.Bool("overridden-download-path", fileDownloadPath != nil),
+		)
+		fileMappingData, err := tx.GetMappingData(ctx, fileAccession)
+		if err != nil {
+			span.Warn("failed to get mapping data of file",
+				slog.String("file-accession", fileAccession),
+				slog.String("dataset-id", mappings.DatasetID),
+				slog.Any("error", err),
+			)
+
+			return nil, err
+		}
+
+		if fileMappingData == nil {
+			span.Error("mapping data for file not found",
+				nil,
+				slog.String("file-accession", fileAccession),
+			)
+
+			// send message to error queue and do not requeue
+			return []func(){app.errorQueue(ctx, message, "mapping data for file not found")}, nil
+		}
+		if err := tx.MapFileToDataset(ctx, mappings.DatasetID, fileMappingData.FileID, fileDownloadPath); err != nil {
+			span.Error("failed to map file to dataset-id",
+				err,
+				slog.String("file-accession", fileAccession),
+			)
+
+			if errors.Is(err, database.ErrUniqueViolation) {
+				return []func(){app.errorQueue(ctx, message, "mapping violates unique constraint")}, nil
+			}
+
+			return nil, err
+		}
+
+		if fileMappingData.SubmissionLocation == "" {
+			span.Warn("file does not have a known submission location, can not remove file from inbox",
+				slog.String("file-id", fileMappingData.FileID),
+			)
+
+			continue
+		}
+
+		filesToCleanFromInbox = append(filesToCleanFromInbox, fileMappingData)
+	}
+
+	if err := tx.UpdateDatasetEvent(ctx, mappings.DatasetID, "registered", string(message.Body)); err != nil {
+		span.Error("failed to update dataset status to registered", err)
+
+		if errors.Is(err, database.ErrForeignKeyViolation) {
+			return []func(){app.errorQueue(ctx, message, "mapping violates foreign key constraint")}, nil
+		}
+
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		span.Error("failed to commit transaction", err)
+		// requeue message as db error is not expected and should succeed on retries
+		return nil, err
+	}
+
+	for _, fileMappingData := range filesToCleanFromInbox {
+		resolvedSubmissionPath := helper.ResolveInboxPath(fileMappingData.SubmissionFilePath, fileMappingData.User, app.inboxConfig)
+		if err := app.inboxWriter.RemoveFile(ctx, fileMappingData.SubmissionLocation, resolvedSubmissionPath); err != nil {
+			span.Warn("failed to remove file from inbox",
+				slog.String("file-id", fileMappingData.FileID),
+				slog.String("submission-path", fileMappingData.SubmissionFilePath),
+				slog.String("submission-location", fileMappingData.SubmissionLocation),
+				slog.Any("error", err),
+			)
+		}
+	}
+
+	return nil, nil
+}
+
+func (app *mapper) handleRelease(ctx context.Context, message *broker.Message) ([]func(), error) {
+	ctx, span := observability.StartSpan(ctx, "handleRelease")
+	defer span.End()
+
+	if err := schema.ValidateJSON(fmt.Sprintf("%s/dataset-release.json", app.schemaPath), message.Body); err != nil {
+		span.Error("incoming message validation failed", err)
+
+		// send message to error queue and do not requeue
+		return []func(){app.errorQueue(ctx, message, "incoming message validation failed")}, nil
+	}
+
+	var datasetRelease schema.DatasetRelease
+	if err := json.Unmarshal(message.Body, &datasetRelease); err != nil {
+		span.Error("failed to unmarshal incoming message", err)
+
+		// send message to error queue and do not requeue
+		return []func(){app.errorQueue(ctx, message, "failed to unmarshal incoming message")}, nil
+	}
+
+	if err := app.db.UpdateDatasetEvent(ctx, datasetRelease.DatasetID, "released", string(message.Body)); err != nil {
+		span.Error("failed to update dataset status", err)
+
+		if errors.Is(err, database.ErrForeignKeyViolation) {
+			return []func(){app.errorQueue(ctx, message, "mapping violates foreign key constraint")}, nil
+		}
+
+		return nil, err
+	}
+
+	// The release is already recorded, so a failed forward is only logged.
+	if err := app.broker.Publish(ctx, "foam_integration", *message); err != nil {
+		span.Error("failed to forward message to foam_integration queue", err)
+	}
+
+	return nil, nil
+}
+
+func (app *mapper) handleDeprecate(ctx context.Context, message *broker.Message) ([]func(), error) {
+	ctx, span := observability.StartSpan(ctx, "handleDeprecate")
+	defer span.End()
+
+	if err := schema.ValidateJSON(fmt.Sprintf("%s/dataset-deprecate.json", app.schemaPath), message.Body); err != nil {
+		span.Error("incoming message validation failed", err)
+
+		// send message to error queue and do not requeue
+		return []func(){app.errorQueue(ctx, message, "incoming message validation failed")}, nil
+	}
+
+	var datasetDeprecate schema.DatasetDeprecate
+	if err := json.Unmarshal(message.Body, &datasetDeprecate); err != nil {
+		span.Error("failed to unmarshal incoming message", err)
+
+		// send message to error queue and do not requeue
+		return []func(){app.errorQueue(ctx, message, "failed to unmarshal incoming message")}, nil
+	}
+
+	if err := app.db.UpdateDatasetEvent(ctx, datasetDeprecate.DatasetID, "deprecated", string(message.Body)); err != nil {
+		span.Error("failed to update dataset status", err)
+
+		if errors.Is(err, database.ErrForeignKeyViolation) {
+			return []func(){app.errorQueue(ctx, message, "mapping violates foreign key constraint")}, nil
+		}
+
+		return nil, err
+	}
+
+	return nil, nil
+}
+
+func (app *mapper) handleFileRemoval(ctx context.Context, message *broker.Message) ([]func(), error) {
+	ctx, span := observability.StartSpan(ctx, "handleFileRemoval")
+	defer span.End()
+
+	if err := schema.ValidateJSON(fmt.Sprintf("%s/dataset-file-removal.json", app.schemaPath), message.Body); err != nil {
+		span.Error("incoming message validation failed", err)
+
+		// send message to error queue and do not requeue
+		return []func(){app.errorQueue(ctx, message, "incoming message validation failed")}, nil
+	}
+
+	var datasetFileRemoval schema.DatasetFileRemoval
+	if err := json.Unmarshal(message.Body, &datasetFileRemoval); err != nil {
+		span.Error("failed to unmarshal incoming message", err)
+
+		// send message to error queue and do not requeue
+		return []func(){app.errorQueue(ctx, message, "failed to unmarshal incoming message")}, nil
+	}
+
+	span.SetAttributes(
+		attribute.String("dataset_id", datasetFileRemoval.DatasetID),
+		attribute.String("accession_id", datasetFileRemoval.AccessionID),
+	)
+
+	tx, err := app.db.BeginTransaction(ctx)
+	if err != nil {
+		span.Warn("failed to begin transaction", slog.Any("error", err))
+
+		return nil, err
+	}
+	defer func() {
+		if err := tx.Rollback(); err != nil {
+			span.Error("failed to rollback transaction", err)
+		}
+	}()
+
+	datasetStatus, err := tx.GetDatasetStatus(ctx, datasetFileRemoval.DatasetID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			span.Error("dataset does not exists", err)
+
+			return []func(){app.errorQueue(ctx, message, "dataset does not exists")}, nil
+		}
+		span.Warn("failed to get dataset status", slog.Any("error", err))
+
+		return nil, err
+	}
+
+	if err := tx.RemoveFileFromDataset(ctx, datasetFileRemoval.DatasetID, datasetFileRemoval.AccessionID); err != nil {
+		if !errors.Is(err, database.ErrNoRowsAffected) {
+			span.Warn("failed to remove file from dataset", slog.Any("error", err))
+
+			return nil, err
+		}
+
+		span.Info("file was not associated with dataset")
+
+		return nil, nil
+	}
+
+	targetStatus := "file_removed"
+
+	// if dataset is deprecated allow file removal but do not "undeprecate" dataset
+	if datasetStatus == "deprecated" {
+		targetStatus = datasetStatus
+	}
+
+	if err := tx.UpdateDatasetEvent(ctx, datasetFileRemoval.DatasetID, targetStatus, string(message.Body)); err != nil {
+		span.Warn("failed to log file removal dataset event", slog.Any("error", err))
+
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		span.Error("failed to commit transaction", err)
+		// requeue message as db error is not expected and should succeed on retries
+		return nil, err
+	}
+
+	return nil, nil
 }
 
 // schemaFromDatasetOperation returns the operation done with dataset supplied in body of the message
-func schemaFromDatasetOperation(body []byte) (string, error) {
+func datasetOperationFromMessage(body []byte) (string, error) {
 	message := make(map[string]any)
 	err := json.Unmarshal(body, &message)
 	if err != nil {
@@ -247,14 +474,21 @@ func schemaFromDatasetOperation(body []byte) (string, error) {
 		return "", errors.New("could not cast operation attribute to string")
 	}
 
-	switch datasetOpsType {
-	case "mapping":
-		return "dataset-mapping", nil
-	case "release":
-		return "dataset-release", nil
-	case "deprecate":
-		return "dataset-deprecate", nil
-	default:
-		return "", errors.New("could not recognize mapping operation")
+	return datasetOpsType, nil
+}
+
+func (app *mapper) errorQueue(ctx context.Context, originMessage *broker.Message, errorQueueReason string) func() {
+	return func() {
+		// Using context.WithoutCancel as this will run as a callback func after handleMessage ctx is canceled, but keeping context to start span under it
+		ctx, span := observability.StartSpan(context.WithoutCancel(ctx), "errorQueue", attribute.String("error-queue-reason", errorQueueReason))
+		defer span.End()
+
+		if originMessage.Headers == nil {
+			originMessage.Headers = make(map[string]any)
+		}
+		originMessage.Headers["error-queue-reason"] = errorQueueReason
+		if err := app.broker.Publish(ctx, "error", *originMessage); err != nil {
+			span.Error("failed to publish to error queue", err)
+		}
 	}
 }
