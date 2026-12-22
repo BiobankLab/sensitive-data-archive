@@ -10,7 +10,7 @@
 set -euo pipefail
 
 CLUSTER_NAME="sda-download-v2-test"
-IMAGE="ghcr.io/neicnordic/sensitive-data-archive:local-test"
+IMAGE="ghcr.io/biobanklab/sensitive-data-archive:local-test"
 SKIP_BUILD=false
 
 for arg in "$@"; do

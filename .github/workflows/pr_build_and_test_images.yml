@@ -191,6 +191,7 @@ jobs:
           - name: "Doa"
             path: "sda-doa"
             image-tag-suffix: "-doa"
+            maven-cache: true
 
           - name: "PostgresSQL"
             path: "postgresql"
@@ -203,6 +204,7 @@ jobs:
           - name: "STFP inbox"
             path: "sda-sftp-inbox"
             image-tag-suffix: "-sftp-inbox"
+            maven-cache: true
 
     steps:
       - name: Set lowercase repo name
@@ -218,12 +220,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The layer with the Maven dependencies is cached until pom.xml or the
+      # base image changes, so Maven Central is not asked again (rate limits).
+      # The GitHub cache backend needs a buildx builder.
+      - name: Set up Docker Buildx
+        if: matrix.maven-cache
+        uses: docker/setup-buildx-action@v4
+
       - name: Build ${{ matrix.name }} container
         uses: docker/build-push-action@v7
         with:
           context: ./${{ matrix.path }}
           push: true
           provenance: false
+          cache-from: ${{ matrix.maven-cache && format('type=gha,scope={0}', matrix.path) || '' }}
+          cache-to: ${{ matrix.maven-cache && format('type=gha,scope={0},mode=max,ignore-error=true', matrix.path) || '' }}
           tags: |
             ghcr.io/${{ env.REPO_LC }}:PR${{ env.PR_NUMBER }}${{ matrix.image-tag-suffix }}
           labels: | # As this is a PR we set the version by the git sha
@@ -514,7 +525,7 @@ jobs:
       - name: Build image
         run: |
           cd sda-sftp-inbox
-          docker build -t neicnordic/sda-inbox-sftp:latest .
+          docker build -t biobanklab/sda-inbox-sftp:latest .
 
       - name: Start Services
         run: |

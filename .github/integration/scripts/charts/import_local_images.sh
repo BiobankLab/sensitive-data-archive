@@ -7,10 +7,10 @@ if [ -z "$1" ]; then
 fi
 
 for name in postgres rabbitmq download; do
-    k3d image import "ghcr.io/neicnordic/sensitive-data-archive:PR$(date +%F)-$name" -c "$1"
+    k3d image import "ghcr.io/biobanklab/sensitive-data-archive:PR$(date +%F)-$name" -c "$1"
 done
 
-k3d image import "ghcr.io/neicnordic/sensitive-data-archive:PR$(date +%F)" -c "$1"
+k3d image import "ghcr.io/biobanklab/sensitive-data-archive:PR$(date +%F)" -c "$1"
 
-docker build -t ghcr.io/neicnordic/sensitive-data-archive:oidc -f .github/integration/scripts/charts/Dockerfile .
-k3d image import ghcr.io/neicnordic/sensitive-data-archive:oidc -c "$1"
+docker build -t ghcr.io/biobanklab/sensitive-data-archive:oidc -f .github/integration/scripts/charts/Dockerfile .
+k3d image import ghcr.io/biobanklab/sensitive-data-archive:oidc -c "$1"

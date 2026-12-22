@@ -29,7 +29,9 @@ jobs:
         run: |
           range="$(git merge-base "$BASE" "$HEAD")..$HEAD"
           failed=0
-          for sha in $(git rev-list --no-merges --reverse "$range"); do
+          # Upstream commits arrive unchanged with every sync and cannot be reworded here.
+          git fetch --quiet --no-tags https://github.com/neicnordic/sensitive-data-archive main
+          for sha in $(git rev-list --no-merges --reverse "$range" ^FETCH_HEAD); do
             # Stored subject only, with CR/LF removed so it cannot forge a workflow command.
             subject=$(git log -1 --format=%s "$sha" | tr -d '\r\n')
             printf '%s\n' "$subject" > "$RUNNER_TEMP/commit-msg"

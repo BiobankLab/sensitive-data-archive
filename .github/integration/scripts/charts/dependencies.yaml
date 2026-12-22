@@ -82,7 +82,7 @@ spec:
         fsGroup: 1000
       containers:
       - name: oidc-server
-        image: ghcr.io/neicnordic/sensitive-data-archive:oidc
+        image: ghcr.io/biobanklab/sensitive-data-archive:oidc
         ports:
         - containerPort: 8080
         resources:

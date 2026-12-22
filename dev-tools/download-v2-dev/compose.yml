@@ -15,7 +15,7 @@ services:
   postgres:
     build:
       context: ../../postgresql
-    image: ghcr.io/neicnordic/sensitive-data-archive:PR${PR_NUMBER:-dev}-postgres
+    image: ghcr.io/biobanklab/sensitive-data-archive:PR${PR_NUMBER:-dev}-postgres
     environment:
       - POSTGRES_PASSWORD=rootpasswd
     healthcheck:
@@ -174,7 +174,7 @@ services:
 
   # gRPC re-encryption service (needed for file downloads)
   reencrypt:
-    image: ghcr.io/neicnordic/sensitive-data-archive:PR${PR_NUMBER:-dev}
+    image: ghcr.io/biobanklab/sensitive-data-archive:PR${PR_NUMBER:-dev}
     command: [sda-reencrypt]
     depends_on:
       credentials:
@@ -188,7 +188,7 @@ services:
 
   # Download service v2
   download:
-    image: ghcr.io/neicnordic/sensitive-data-archive:PR${PR_NUMBER:-dev}
+    image: ghcr.io/biobanklab/sensitive-data-archive:PR${PR_NUMBER:-dev}
     command:
       - sda-download
       - "--config-file=/config.yaml"

@@ -35,7 +35,7 @@ services:
     environment:
       - KEYSTORE_PASSWORD=testingthis
   inbox:
-    image: neicnordic/sda-inbox-sftp
+    image: biobanklab/sda-inbox-sftp
     ports:
       - "2222:2222"
     deploy:
@@ -56,7 +56,7 @@ services:
       - BROKER_HOST=mq
       - BROKER_USERNAME=test
       - BROKER_PASSWORD=test
-      - BROKER_VHOST=test
+      - BROKER_VHOST=sda
       - KEYSTORE_PATH=/etc/ssl/certs/java/keystore.p12
       - KEYSTORE_PASSWORD=testingthis
     volumes:
@@ -94,25 +94,20 @@ services:
 
   mq:
     container_name: mq
-    image: ghcr.io/neicnordic/sda-mq:v1.4.0
+    build: ../../rabbitmq
     depends_on:
       - certfixer
     environment:
-      - MQ_SERVER_CERT=/etc/rabbitmq/ssl/mq.pem
-      - MQ_SERVER_KEY=/etc/rabbitmq/ssl/mq.key
-      - MQ_CA=/etc/rabbitmq/ssl/ca.pem
-      - MQ_USER=test
-      - MQ_PASSWORD_HASH=C5ufXbYlww6ZBcEqDUB04YdUptO81s+ozI3Ll5GCHTnv8NAm
-      - MQ_VHOST=test
-      - MQ_VERIFY=verify_none
+      - RABBITMQ_SERVER_CERT=/etc/rabbitmq/ssl/mq.pem
+      - RABBITMQ_SERVER_KEY=/etc/rabbitmq/ssl/mq-key.pem
+      - RABBITMQ_DEFAULT_USER=test
+      - RABBITMQ_DEFAULT_PASS=test
     ports:
       - "15672:15672"
       - "5672:5672"
       - "5671:5671"
     volumes:
-      - ./certs/ca.pem:/etc/rabbitmq/ssl/ca.pem
-      - ./certs/mq.pem:/etc/rabbitmq/ssl/mq.pem
-      - ./certs/mq-key.pem:/etc/rabbitmq/ssl/mq.key
+      - certs:/etc/rabbitmq/ssl
     healthcheck:
       test:
         [

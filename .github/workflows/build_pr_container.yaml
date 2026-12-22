@@ -180,11 +180,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # For the cache of the Maven dependencies, shared with "PR " workflow
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
       - name: Build container for sda-sftp-inbox
         uses: docker/build-push-action@v6
         with:
           context: ./sda-sftp-inbox
           push: true
+          cache-from: type=gha,scope=sda-sftp-inbox
+          cache-to: type=gha,scope=sda-sftp-inbox,mode=max,ignore-error=true
           tags: |
             ghcr.io/${{ env.REPO_LC }}:sha-${{ github.sha }}-sftp-inbox
             ghcr.io/${{ env.REPO_LC }}:PR${{ github.event.number }}-sftp-inbox
@@ -216,6 +222,8 @@ jobs:
         with:
           context: ./sda-doa
           push: true
+          cache-from: type=gha,scope=sda-doa
+          cache-to: type=gha,scope=sda-doa,mode=max,ignore-error=true
           tags: |
             ghcr.io/${{ env.REPO_LC }}:sha-${{ github.sha }}-doa
             ghcr.io/${{ env.REPO_LC }}:PR${{ github.event.number }}-doa
@@ -399,13 +407,14 @@ jobs:
 
       - name: Check deployment
         run: |
-          sleep 30
           for n in api auth download finalize inbox ingest mapper reencrypt sync syncapi verify; do
             if [ ${{matrix.storage}} == "posix" ] && [ "$n" == "auth" ] || [ "$n" == "sync" ] || [ "$n" == "syncapi" ]; then
               continue
             fi
-            if [ ! $(kubectl get pods -l role="$n" -o=jsonpath='{.items[*].status.containerStatuses[0].ready}' | grep true) ]; then
-              echo "$n is not ready after 30s, exiting"
+            if ! kubectl wait --for=condition=ready pod -l role="$n" --timeout=90s; then
+              echo "$n is not ready after 90s, exiting"
+              kubectl describe pod -l role="$n"
+              kubectl logs -l role="$n" --tail=20
               exit 1
             fi
           done

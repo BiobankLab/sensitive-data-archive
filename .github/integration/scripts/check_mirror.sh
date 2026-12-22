@@ -9,7 +9,7 @@ shopt -s inherit_errexit
 mirror="ghcr.io/neicnordic/sda-ci-mirror"
 list=".github/integration/mirror-images.txt"
 # not mirrored: ls_aai_mock is outside the mirror's scope, sda-inbox-sftp and sda-postgres-scale are built locally
-allowed="harbor.nbis.se/test/ls_aai_mock:.*|neicnordic/sda-inbox-sftp|sda-postgres-scale"
+allowed="harbor.nbis.se/test/ls_aai_mock:.*|biobanklab/sda-inbox-sftp|sda-postgres-scale"
 
 charts=.github/integration/scripts/charts
 manifests=(.github/integration/*.yml sda-download/dev_utils/*.yml sda-sftp-inbox/dev_utils/docker-compose.yml
@@ -31,7 +31,7 @@ while read -r ref; do
         awk -v t="${ref#"$mirror":}" '!/^#/ && $2 == t { found = 1 } END { exit !found }' "$list" ||
             bad+=("$ref (not in $list)")
         ;;
-    ghcr.io/biobanklab/sensitive-data-archive:* | ghcr.io/neicnordic/sensitive-data-archive:* | ghcr.io/neicnordic/sda-mq:*) ;; # our own images
+    ghcr.io/biobanklab/sensitive-data-archive:*) ;; # our own images
     *) [[ "$ref" =~ ^($allowed)$ ]] || bad+=("$ref (not mirrored)") ;;
     esac
 done < <(sort -u <<<"$refs")

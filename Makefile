@@ -21,21 +21,21 @@ bootstrap: go-version-check docker-version-check
 # build containers
 build-all: build-postgresql build-rabbitmq build-sda build-sda-download build-sda-sftp-inbox build-sda-admin build-sda-validator-orchestrator
 build-postgresql:
-	@cd postgresql && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-postgres .
+	@cd postgresql && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-postgres .
 build-rabbitmq:
-	@cd rabbitmq && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-rabbitmq .
+	@cd rabbitmq && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-rabbitmq .
 build-sda:
-	@cd sda && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F) .
+	@cd sda && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F) .
 build-sda-download:
-	@cd sda-download && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-download .
+	@cd sda-download && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-download .
 build-sda-sftp-inbox:
-	@cd sda-sftp-inbox && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-sftp-inbox .
+	@cd sda-sftp-inbox && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-sftp-inbox .
 build-sda-admin:
 	@cd sda-admin && go build
 build-sda-doa:
-	@cd sda-doa && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-doa .
+	@cd sda-doa && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-doa .
 build-sda-validator-orchestrator:
-	@cd sda-validator/orchestrator && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-validator-orchestrator .
+	@cd sda-validator/orchestrator && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-validator-orchestrator .
 
 
 go-version-check: SHELL:=/bin/bash
@@ -293,10 +293,10 @@ k3d-version-check:
 	@if [ ! $$(command -v kubectl) ]; then\
 		echo "kubectl is missing";\
 	fi
+# Host ports for the ingress. CI sets this empty, its tests never use them.
+K3D_PORTS ?= --port "80:80@loadbalancer" --port "443:443@loadbalancer"
 k3d-create-cluster:
-	@k3d cluster create --agents 2 --image rancher/k3s:v1.36.3-k3s1 \
-	--port "80:80@loadbalancer" \
-	--port "443:443@loadbalancer"
+	@k3d cluster create --agents 2 --image rancher/k3s:v1.36.3-k3s1 $(K3D_PORTS)
 k3d-delete-cluster:
 	@k3d cluster delete
 k3d-deploy-dependencies-federated:
