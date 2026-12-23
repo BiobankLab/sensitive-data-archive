@@ -3,121 +3,162 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/neicnordic/sensitive-data-archive/internal/broker"
-	"github.com/neicnordic/sensitive-data-archive/internal/config"
+	interceptconfig "github.com/neicnordic/sensitive-data-archive/cmd/intercept/config"
+	broker "github.com/neicnordic/sensitive-data-archive/internal/broker/v2"
+	"github.com/neicnordic/sensitive-data-archive/internal/broker/v2/rabbitmq"
+	configv2 "github.com/neicnordic/sensitive-data-archive/internal/config/v2"
 
 	log "github.com/sirupsen/logrus"
 )
 
+type messageType string
+
 const (
-	msgAccession string = "accession"
-	msgCancel    string = "cancel"
-	msgIngest    string = "ingest"
-	msgMapping   string = "mapping"
-	msgRelease   string = "release"
-	msgDeprecate string = "deprecate"
+	messageTypeAccession messageType = "accession"
+	messageTypeCancel    messageType = "cancel"
+	messageTypeIngest    messageType = "ingest"
+	messageTypeMapping   messageType = "mapping"
+	messageTypeRelease   messageType = "release"
+	messageTypeDeprecate messageType = "deprecate"
 )
 
+type intercept struct {
+	broker  broker.Broker
+	routing map[messageType]string
+}
+
 func main() {
-	forever := make(chan bool)
-	conf, err := config.NewConfig("intercept")
-	if err != nil {
+	if err := run(); err != nil {
 		log.Fatal(err)
 	}
-	mq, err := broker.NewMQ(conf.Broker)
-	if err != nil {
-		log.Fatal(err)
+}
+
+func run() error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := configv2.Load(); err != nil {
+		return fmt.Errorf("failed to load config: %v", err)
 	}
 
-	defer mq.Channel.Close()
-	defer mq.Connection.Close()
+	app := &intercept{
+		routing: map[messageType]string{
+			messageTypeAccession: interceptconfig.AccessionRoutingKey(),
+			messageTypeCancel:    interceptconfig.CancelRoutingKey(),
+			messageTypeIngest:    interceptconfig.IngestRoutingKey(),
+			messageTypeMapping:   interceptconfig.MappingRoutingKey(),
+			messageTypeRelease:   interceptconfig.ReleaseRoutingKey(),
+			messageTypeDeprecate: interceptconfig.DeprecateRoutingKey(),
+		},
+	}
 
-	go func() {
-		connError := mq.ConnectionWatcher()
-		log.Error(connError)
-		forever <- false
-	}()
+	var err error
+	app.broker, err = rabbitmq.NewRabbitMQBroker(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to create new rabbit mq broker: %w", err)
+	}
 
-	go func() {
-		connError := mq.ChannelWatcher()
-		log.Error(connError)
-		forever <- false
-	}()
-
-	log.Info("Starting intercept service")
-
-	go func() {
-		messages, err := mq.GetMessages(conf.Broker.Queue)
-		if err != nil {
-			log.Fatal(err)
+	defer func() {
+		if app.broker == nil {
+			return
 		}
-		for delivered := range messages {
-			log.Debugf("Received a message: %s", delivered.Body)
-
-			msgType, err := typeFromMessage(delivered.Body)
-			if err != nil {
-				log.Errorf("Failed to get type for message (%v), reason: %v", msgType, err.Error())
-				if err := delivered.Ack(false); err != nil {
-					log.Errorf("Failed acking canceled work, reason: (%v)", err)
-				}
-				// Restart on new message
-				continue
-			}
-
-			routing := map[string]string{
-				msgAccession: "accession",
-				msgCancel:    "ingest",
-				msgIngest:    "ingest",
-				msgMapping:   "mappings",
-				msgRelease:   "mappings",
-				msgDeprecate: "mappings",
-			}
-
-			routingKey := routing[msgType]
-
-			if routingKey == "" {
-				log.Infof("Don't know schema for message type (corr-id: %s, msgType: %s, message: %s)",
-					delivered.CorrelationId, msgType, delivered.Body)
-
-				unknownSchemaErr := mq.SendMessage(delivered.CorrelationId, conf.Broker.Exchange, "unknown_schema", delivered.Body)
-				if unknownSchemaErr != nil {
-					log.Errorf("Failed to publish message with type: %v, to \"unknown_schema\" queue (corr-id: %s, reason: %v)",
-						msgType, delivered.CorrelationId, unknownSchemaErr)
-
-					deadErr := mq.SendMessage(delivered.CorrelationId, "sda.dead", "dead", delivered.Body)
-					if deadErr != nil {
-						log.Errorf("Failed to publish message (get file size error), to error queue (corr-id: %s, reason: %v)",
-							delivered.CorrelationId, deadErr)
-					}
-				}
-
-				if err := delivered.Ack(false); err != nil {
-					log.Errorf("Failed to ack message for reason: %v", err)
-				}
-
-				// Restart on new message
-				continue
-			}
-
-			log.Infof("Routing message (correlation-id: %s, routingkey: %s)", delivered.CorrelationId, routingKey)
-			if err := mq.SendMessage(delivered.CorrelationId, conf.Broker.Exchange, routingKey, delivered.Body); err != nil {
-				log.Errorf("failed to publish message, reason: (%v)", err)
-			}
-			if err := delivered.Ack(false); err != nil {
-				log.Errorf("failed to ack message for reason: %v", err)
-			}
+		if err := app.broker.Close(); err != nil {
+			slog.Error("could not close broker", "error", err)
 		}
 	}()
 
-	<-forever
+	consumeErr := make(chan error, 1)
+	go func() {
+		consumeErr <- app.broker.Subscribe(ctx, interceptconfig.SourceQueue(), app.handleMessage)
+	}()
+
+	slog.Info("intercept service started")
+
+	sigc := make(chan os.Signal, 1)
+	signal.Notify(sigc, os.Interrupt, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+
+	select {
+	case sig := <-sigc:
+		slog.Info("received signal, shutting down gracefully", "signal", sig)
+		cancel()
+
+		// Subscribe returns once the handler that was running has finished
+		// and acked its message; broker.shutdown_grace cancels the handler's
+		// context after that long, but the handler decides when it returns.
+		// A second signal skips the wait.
+		select {
+		case err := <-consumeErr:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("consumer failure during shutdown", "error", err)
+			}
+		case sig := <-sigc:
+			slog.Warn("received a second signal, not waiting for the running handler", "signal", sig)
+		}
+
+		return nil
+	case err := <-consumeErr:
+		if !errors.Is(err, context.Canceled) {
+			slog.Error("consumer failure", "error", err, "source-queue", interceptconfig.SourceQueue())
+			cancel()
+
+			return err
+		}
+
+		return nil
+	}
+}
+
+func (app *intercept) handleMessage(ctx context.Context, message *broker.Message) ([]func(), error) {
+	msgType, err := typeFromMessage(message.Body)
+	if err != nil {
+		slog.Error("Failed to get type from message",
+			slog.String("message-key", message.Key),
+			slog.Any("error", err),
+		)
+		// Restart on new message
+		return nil, nil
+	}
+
+	routingKey := app.routing[msgType]
+
+	if routingKey == "" {
+		slog.Warn("unknown routing key for message type, routing to unknown_schema",
+			slog.String("message-key", message.Key),
+			slog.String("message-type", string(msgType)),
+		)
+
+		routingKey = "unknown_schema"
+	}
+
+	slog.Info(
+		"Routing message",
+		slog.String("message-key", message.Key),
+		slog.String("message-type", string(msgType)),
+		slog.String("routing-key", routingKey),
+	)
+	if err := app.broker.Publish(ctx, routingKey, *message); err != nil {
+		slog.Error("failed to publish message",
+			slog.Any("error", err),
+		)
+
+		return nil, err
+	}
+
+	return nil, nil
 }
 
 // typeFromMessage returns the type value given a JSON structure for the message
 // supplied in body
-func typeFromMessage(body []byte) (string, error) {
+func typeFromMessage(body []byte) (messageType, error) {
 	message := make(map[string]any)
 	err := json.Unmarshal(body, &message)
 	if err != nil {
@@ -134,5 +175,5 @@ func typeFromMessage(body []byte) (string, error) {
 		return "", errors.New("could not cast type attribute to string")
 	}
 
-	return msgType, nil
+	return messageType(msgType), nil
 }

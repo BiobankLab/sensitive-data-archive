@@ -19,9 +19,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jwt"
+	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwk/jwkbb"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/neicnordic/crypt4gh/keys"
 	"golang.org/x/crypto/ssh"
 )
@@ -133,12 +134,12 @@ func ParsePrivateRSAKey(path, keyName string) (jwk.Key, error) {
 		return nil, err
 	}
 
-	prKeyParsed, err := jwk.ParseKey(prKey, jwk.WithPEM(true))
+	prKeyParsed, err := jwk.ParseKey(prKey, jwk.WithX509(true))
 	if err != nil {
 		return nil, err
 	}
 
-	if prKeyParsed.KeyType() != "RSA" {
+	if prKeyParsed.KeyType() != jwa.RSA() {
 		return nil, fmt.Errorf("bad key format, expected RSA got %v", prKeyParsed.KeyType())
 	}
 
@@ -154,14 +155,14 @@ func CreateRSAkeys(prPath, pubPath string) error {
 	publickey := &privatekey.PublicKey
 
 	// dump private key to file
-	privateKeyBytes, err := jwk.EncodePEM(privatekey)
+	privateKeyBytes, err := jwkbb.EncodePEM(privatekey)
 	if err != nil {
 		return err
 	}
 	_ = os.WriteFile(prPath+"/rsa", privateKeyBytes, 0600)
 
 	// dump public key to file
-	publicKeyBytes, err := jwk.EncodePEM(publickey)
+	publicKeyBytes, err := jwkbb.EncodePEM(publickey)
 	if err != nil {
 		return err
 	}
@@ -219,7 +220,12 @@ func CreateRSAToken(jwtKey jwk.Key, headerAlg string, tokenClaims map[string]any
 	if err := jwk.AssignKeyID(jwtKey); err != nil {
 		return "AssignKeyID failed", err
 	}
-	if err := jwtKey.Set(jwk.AlgorithmKey, jwa.KeyAlgorithmFrom(headerAlg)); err != nil {
+	alg, err := jwa.KeyAlgorithmFrom(headerAlg)
+	if err != nil {
+		return "algorithm detection failed", err
+	}
+
+	if err := jwtKey.Set(jwk.AlgorithmKey, alg); err != nil {
 		return "Set algorithm failed", err
 	}
 
@@ -230,7 +236,7 @@ func CreateRSAToken(jwtKey jwk.Key, headerAlg string, tokenClaims map[string]any
 		}
 	}
 
-	tokenString, err := jwt.Sign(token, jwt.WithKey(jwa.RS256, jwtKey))
+	tokenString, err := jwt.Sign(token, jwt.WithKey(jwa.RS256(), jwtKey))
 	if err != nil {
 		return "no-token", err
 	}
@@ -243,7 +249,12 @@ func CreateECToken(jwtKey jwk.Key, headerAlg string, tokenClaims map[string]any)
 	if err := jwk.AssignKeyID(jwtKey); err != nil {
 		return "AssignKeyID failed", err
 	}
-	if err := jwtKey.Set(jwk.AlgorithmKey, jwa.KeyAlgorithmFrom(headerAlg)); err != nil {
+	alg, err := jwa.KeyAlgorithmFrom(headerAlg)
+	if err != nil {
+		return "algorithm detection failed", err
+	}
+
+	if err := jwtKey.Set(jwk.AlgorithmKey, alg); err != nil {
 		return "Set algorithm failed", err
 	}
 
@@ -254,7 +265,7 @@ func CreateECToken(jwtKey jwk.Key, headerAlg string, tokenClaims map[string]any)
 		}
 	}
 
-	tokenString, err := jwt.Sign(token, jwt.WithKey(jwa.ES256, jwtKey))
+	tokenString, err := jwt.Sign(token, jwt.WithKey(jwa.ES256(), jwtKey))
 	if err != nil {
 		return "no-token", err
 	}
@@ -271,14 +282,14 @@ func CreateHSToken(key []byte, tokenClaims map[string]any) (string, error) {
 		}
 	}
 
-	jwtKey, err := jwk.FromRaw(key)
+	jwtKey, err := jwk.Import[jwk.Key](key)
 	if err != nil {
 		return "Create key failed", err
 	}
 	if err := jwk.AssignKeyID(jwtKey); err != nil {
 		return "AssignKeyID failed", err
 	}
-	tokenString, err := jwt.Sign(token, jwt.WithKey(jwa.HS256, jwtKey))
+	tokenString, err := jwt.Sign(token, jwt.WithKey(jwa.HS256(), jwtKey))
 	if err != nil {
 		return "no-token", err
 	}
@@ -294,12 +305,12 @@ func ParsePrivateECKey(path, keyName string) (jwk.Key, error) {
 		return nil, err
 	}
 
-	prKeyParsed, err := jwk.ParseKey(prKey, jwk.WithPEM(true))
+	prKeyParsed, err := jwk.ParseKey(prKey, jwk.WithX509(true))
 	if err != nil {
 		return nil, err
 	}
 
-	if prKeyParsed.KeyType() != "EC" {
+	if prKeyParsed.KeyType() != jwa.EC() {
 		return nil, fmt.Errorf("bad key format, expected EC got %v", prKeyParsed.KeyType())
 	}
 
@@ -315,14 +326,14 @@ func CreateECkeys(prPath, pubPath string) error {
 	publickey := &privatekey.PublicKey
 
 	// dump private key to file
-	privateKeyBytes, err := jwk.EncodePEM(privatekey)
+	privateKeyBytes, err := jwkbb.EncodePEM(privatekey)
 	if err != nil {
 		return err
 	}
 	_ = os.WriteFile(prPath+"/ec", privateKeyBytes, 0600)
 
 	// dump public key to file
-	publicKeyBytes, err := jwk.EncodePEM(publickey)
+	publicKeyBytes, err := jwkbb.EncodePEM(publickey)
 	if err != nil {
 		return err
 	}
@@ -465,4 +476,49 @@ func UnanonymizeFilepath(fp string, username string) string {
 	}
 
 	return filepath.Join(sanitized, fp)
+}
+
+// InboxProjectConfig describes how a deployment names its per-user inbox directories, so an
+// anonymized submission path (the user prefix stripped) can be resolved back to the physical
+// inbox-relative path. An empty Code selects stock SDA behavior.
+type InboxProjectConfig struct {
+	// Code optionally prefixes the per-user inbox directory (e.g. "p11"). Empty keeps the
+	// stock layout where the directory is the normalized username (see UnanonymizeFilepath).
+	Code string
+	// Delimiter separates Code from the username (e.g. "-"). Unused when
+	// Code is empty.
+	Delimiter string
+}
+
+// ResolveInboxPath reconstructs the physical inbox-relative path for an anonymized submission
+// filePath.
+//
+// With no Code it is the stock round-trip, deferring to UnanonymizeFilepath unchanged (normalize
+// the username, first "@" -> "_", and prepend "<user>/"), so existing deployments are unaffected,
+// edge inputs included.
+//
+// With a Code it rebuilds "<Code><delimiter><username>/<filePath>" using the RAW username. In
+// this branch an already-resolved path (e.g. on reprocessing) is returned as-is, with any leading
+// separator normalized away. Whether to normalize is derived from the project code rather than
+// configured separately: a project code denotes a TSD-style inbox namespaced by project (e.g.
+// FEGA-Norway's "p11-dummy@elixir-europe.org/files/..."), which stores the username verbatim. No
+// current deployment needs a project code together with normalization; add an explicit toggle if
+// one does.
+func ResolveInboxPath(filePath, username string, cfg InboxProjectConfig) string {
+	if cfg.Code == "" {
+		return UnanonymizeFilepath(filePath, username)
+	}
+
+	userDir := cfg.Code + cfg.Delimiter + username
+	// Tolerate leading separators from older proxy formats (e.g. "/p11-user/files/..."); without
+	// stripping them the prefix check below misses and userDir gets prepended a second time.
+	relPath := strings.TrimLeft(filePath, "/")
+	// Treat as already-resolved only on a path-segment boundary, so "p11-user2/..." is not mistaken
+	// for the "p11-user" directory. A submission path always has a file component, so relPath is
+	// never the bare userDir.
+	if strings.HasPrefix(relPath, userDir+"/") {
+		return relPath
+	}
+
+	return filepath.Join(userDir, relPath)
 }

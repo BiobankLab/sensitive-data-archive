@@ -11,7 +11,7 @@ services:
         condition: service_healthy
     environment:
       - PGPASSWORD=rootpasswd
-    image: python:3.11-slim
+    image: ghcr.io/neicnordic/sda-ci-mirror:python-3.14-slim-trixie
     volumes:
       - ./scripts:/scripts
       - shared:/shared
@@ -56,38 +56,26 @@ services:
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
 
-  minio:
-    image: minio/minio
-    command: server /data  --console-address ":9001"
+  s3:
+    extends:
+      file: ceph-rgw.yml
+      service: ceph
     container_name: s3
-    environment:
-      - MINIO_ROOT_USER=access
-      - MINIO_ROOT_PASSWORD=secretKey
-      - MINIO_SERVER_URL=http://127.0.0.1:9000
-    healthcheck:
-      test: ["CMD", "curl", "-fkq", "http://localhost:9000/minio/health/live"]
-      interval: 10s
-      timeout: 2s
-      retries: 6
     ports:
       - "19000:9000"
-      - "19001:9001"
-    volumes:
-      - minio_data:/data
 
   s3inbox:
     build:
       args:
         GOLANG_VERSION: ${GOLANG_VERSION:-1.20}
       context: ../../sda
-      target: debug
     image: ghcr.io/biobanklab/sensitive-data-archive:PR${PR_NUMBER}
     command: [ sda-s3inbox ]
     container_name: s3inbox
     depends_on:
       credentials:
         condition: service_completed_successfully
-      minio:
+      s3:
         condition: service_healthy
       mock-aai:
         condition: service_healthy
@@ -98,9 +86,9 @@ services:
     environment:
       - BROKER_PASSWORD=inbox
       - BROKER_USER=inbox
-      - BROKER_ROUTINGKEY=inbox
-      - DB_PASSWORD=inbox
-      - DB_USER=inbox
+      - ROUTING_KEY=inbox
+      - DATABASE_PASSWORD=inbox
+      - DATABASE_USER=inbox
     extra_hosts:
       - "localhost:host-gateway"
     restart: always
@@ -118,7 +106,7 @@ services:
     depends_on:
       credentials:
         condition: service_completed_successfully
-      minio:
+      s3:
         condition: service_healthy
       postgres:
         condition: service_healthy
@@ -129,8 +117,8 @@ services:
       - BROKER_USER=ingest
       - BROKER_QUEUE=ingest
       - BROKER_ROUTINGKEY=archived
-      - DB_PASSWORD=ingest
-      - DB_USER=ingest
+      - DATABASE_PASSWORD=ingest
+      - DATABASE_USER=ingest
     restart: always
     volumes:
       - ./sda/config.yaml:/config.yaml
@@ -143,7 +131,7 @@ services:
     depends_on:
       credentials:
         condition: service_completed_successfully
-      minio:
+      s3:
         condition: service_healthy
       postgres:
         condition: service_healthy
@@ -154,8 +142,8 @@ services:
       - BROKER_USER=verify
       - BROKER_QUEUE=archived
       - BROKER_ROUTINGKEY=verified
-      - DB_PASSWORD=verify
-      - DB_USER=verify
+      - DATABASE_PASSWORD=verify
+      - DATABASE_USER=verify
     restart: always
     volumes:
       - ./sda/config.yaml:/config.yaml
@@ -168,7 +156,7 @@ services:
     depends_on:
       credentials:
         condition: service_completed_successfully
-      minio:
+      s3:
         condition: service_healthy
       postgres:
         condition: service_healthy
@@ -177,10 +165,10 @@ services:
     environment:
       - BROKER_PASSWORD=finalize
       - BROKER_USER=finalize
-      - BROKER_QUEUE=accession
-      - BROKER_ROUTINGKEY=completed
-      - DB_PASSWORD=finalize
-      - DB_USER=finalize
+      - SOURCE_QUEUE=accession
+      - ROUTING_KEY=completed
+      - DATABASE_PASSWORD=finalize
+      - DATABASE_USER=finalize
     restart: always
     volumes:
       - ./sda/config.yaml:/config.yaml
@@ -193,7 +181,7 @@ services:
     depends_on:
       credentials:
         condition: service_completed_successfully
-      minio:
+      s3:
         condition: service_healthy
       postgres:
         condition: service_healthy
@@ -203,8 +191,8 @@ services:
       - BROKER_PASSWORD=mapper
       - BROKER_USER=mapper
       - BROKER_QUEUE=mappings
-      - DB_PASSWORD=mapper
-      - DB_USER=mapper
+      - DATABASE_PASSWORD=mapper
+      - DATABASE_USER=mapper
     restart: always
     volumes:
       - ./sda/config.yaml:/config.yaml
@@ -217,7 +205,7 @@ services:
     depends_on:
       credentials:
         condition: service_completed_successfully
-      minio:
+      s3:
         condition: service_healthy
       postgres:
         condition: service_healthy
@@ -226,9 +214,9 @@ services:
     environment:
       - BROKER_PASSWORD=sync
       - BROKER_USER=sync
-      - BROKER_QUEUE=mapping_stream
-      - DB_PASSWORD=sync
-      - DB_USER=sync
+      - SOURCE_QUEUE=mapping_stream
+      - DATABASE_PASSWORD=sync
+      - DATABASE_USER=sync
     restart: always
     volumes:
       - ./sda/config.yaml:/config.yaml
@@ -268,7 +256,7 @@ services:
       interval: 10s
       timeout: 2s
       retries: 6
-    image: registry.gitlab.ics.muni.cz:443/perun/deployment/proxyidp/proxyidp-public-docker-images/ls_aai_mock:2.5.3-broker2.1.13-tomcat9.0-jdk21
+    image: harbor.nbis.se/test/ls_aai_mock:2.5.3-broker2.1.13-tomcat9.0-jdk21
     ports:
       - "8800:8080"
     volumes:
@@ -286,7 +274,7 @@ services:
       interval: 10s
       timeout: 2s
       retries: 6
-    image: mysql/mysql-server:latest
+    image: ghcr.io/neicnordic/sda-ci-mirror:mysql-mysql-server-8.0.32-1.2.11-server
     volumes:
       - ./sda/aai-mock/aai-mock.sql:/docker-entrypoint-initdb.d/1.sql
 
@@ -305,8 +293,8 @@ services:
     environment:
       - BROKER_PASSWORD=api
       - BROKER_USER=api
-      - DB_PASSWORD=api
-      - DB_USER=api
+      - DATABASE_PASSWORD=api
+      - DATABASE_USER=api
     extra_hosts:
       - "localhost:host-gateway"
     image: ghcr.io/biobanklab/sensitive-data-archive:PR${PR_NUMBER}
@@ -363,7 +351,7 @@ services:
       - PGPASSWORD=rootpasswd
       - STORAGETYPE=s3
       - SYNCTEST=true
-    image: python:3.11-slim-bullseye
+    image: ghcr.io/neicnordic/sda-ci-mirror:python-3.14-slim-trixie
     profiles:
       - tests
     volumes:
@@ -371,7 +359,12 @@ services:
       - ./tests:/tests
 
 volumes:
-  minio_data:
   postgres_data:
   rabbitmq_data:
   shared:
+
+networks:
+  default:
+    driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: "1400"

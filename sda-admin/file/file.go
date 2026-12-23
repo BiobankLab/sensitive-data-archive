@@ -2,13 +2,20 @@ package file
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
+	"os"
 	"path"
 
 	"github.com/neicnordic/sensitive-data-archive/sda-admin/helpers"
 	"github.com/tidwall/pretty"
+	"golang.org/x/term"
 )
+
+// ErrAborted is returned when the user explicitly cancels an interactive prompt (e.g. Ctrl+C).
+var ErrAborted = errors.New("aborted by user")
 
 type RequestBodyFileIngest struct {
 	Filepath string `json:"filepath"`
@@ -21,7 +28,19 @@ type RequestBodyFileAccession struct {
 	User        string `json:"user"`
 }
 
-// List returns all files
+type RequestBodyUpdateReason struct {
+	Reason string `json:"reason"`
+}
+
+// List fetches and prints all files for username, auto-paginating.
+//
+// When stdout is a TTY (interactive session), each page is printed as it
+// arrives and the user is prompted to press Enter or Space for the next page,
+// or Ctrl+C to abort.
+//
+// When stdout is not a TTY (e.g. piped to jq or another program), all pages
+// are collected and emitted as a single JSON array so that consumers always
+// receive valid JSON.
 func List(apiURI, token, username string) error {
 	parsedURL, err := url.Parse(apiURI)
 	if err != nil {
@@ -29,14 +48,108 @@ func List(apiURI, token, username string) error {
 	}
 	parsedURL.Path = path.Join(parsedURL.Path, "users", username, "files")
 
-	response, err := helpers.GetResponseBody(parsedURL.String(), token)
-	if err != nil {
-		return err
+	isTTY := term.IsTerminal(int(os.Stdout.Fd())) //nolint:gosec
+
+	var allItems []json.RawMessage
+	cursor := ""
+	for {
+		u := *parsedURL
+		if cursor != "" {
+			q := u.Query()
+			q.Set("cursor", cursor)
+			u.RawQuery = q.Encode()
+		}
+
+		body, headers, err := helpers.GetPagedResponseBody(u.String(), token)
+		if err != nil {
+			return err
+		}
+
+		cursor = headers.Get("X-Next-Cursor")
+
+		allItems, err = handleListPage(body, cursor, isTTY, allItems)
+		if err != nil {
+			return err
+		}
+		if cursor == "" {
+			break
+		}
 	}
 
-	fmt.Print(string(pretty.Pretty(response)))
+	if !isTTY {
+		if allItems == nil {
+			allItems = make([]json.RawMessage, 0)
+		}
+		out, err := json.Marshal(allItems)
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Print(string(pretty.Pretty(out)))
+	}
 
 	return nil
+}
+
+func handleListPage(body []byte, cursor string, isTTY bool, allItems []json.RawMessage) ([]json.RawMessage, error) {
+	if isTTY {
+		_, _ = fmt.Print(string(pretty.Pretty(body)))
+		if cursor == "" {
+			return allItems, nil
+		}
+		_, _ = fmt.Fprint(os.Stderr, "-- Press [Enter] or [Space] for next page, Ctrl+C to quit --")
+		if err := waitForContinue(); err != nil {
+			return nil, err
+		}
+		_, _ = fmt.Fprintln(os.Stderr)
+
+		return allItems, nil
+	}
+
+	var page []json.RawMessage
+	if err := json.Unmarshal(body, &page); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w", err)
+	}
+
+	return append(allItems, page...), nil
+}
+
+// waitForContinue is a variable so it can be replaced in tests.
+var waitForContinue = waitForUserContinue
+
+// waitForUserContinue waits for the user to press Enter or Space before showing
+// the next page. In raw terminal mode a single keystroke suffices; when stdin
+// is not a tty (e.g. piped input or tests) it auto-continues.
+func waitForUserContinue() error {
+	fd := int(os.Stdin.Fd()) //nolint:gosec
+	if !term.IsTerminal(fd) {
+		return nil
+	}
+
+	oldState, err := term.MakeRaw(fd)
+	if err != nil {
+		_, scanErr := fmt.Fscanln(os.Stdin)
+		if scanErr == nil || errors.Is(scanErr, io.EOF) {
+			return nil
+		}
+
+		return scanErr
+	}
+	defer term.Restore(fd, oldState) //nolint:errcheck
+
+	buf := make([]byte, 1)
+	for {
+		if _, err := os.Stdin.Read(buf); err != nil {
+			return err
+		}
+		switch buf[0] {
+		case '\r', '\n', ' ':
+			return nil
+		case 3: // Ctrl+C
+			_, _ = fmt.Fprintln(os.Stderr)
+
+			return ErrAborted
+		}
+	}
 }
 
 // Ingest triggers the ingestion of a file via the SDA API.
@@ -133,4 +246,40 @@ func RotateKey(apiURI, token, fileID string) error {
 	}
 
 	return nil
+}
+
+func GetEvent(apiURI, token, fileID string) ([]byte, error) {
+	parsedURL, err := url.Parse(apiURI)
+	if err != nil {
+		return nil, err
+	}
+
+	parsedURL.Path = path.Join(parsedURL.Path, "file", "events", fileID)
+	responseBody, err := helpers.GetReq(parsedURL.String(), token, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return responseBody, nil
+}
+
+func PostEvent(apiURI, token, fileID, event, reason string) ([]byte, error) {
+	parsedURL, err := url.Parse(apiURI)
+	if err != nil {
+		return nil, err
+	}
+
+	payload := RequestBodyUpdateReason{Reason: reason}
+	jsonBody, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+
+	parsedURL.Path = path.Join(parsedURL.Path, "file", "events", fileID, event)
+	responseBody, err := helpers.PostReq(parsedURL.String(), token, jsonBody)
+	if err != nil {
+		return nil, err
+	}
+
+	return responseBody, nil
 }

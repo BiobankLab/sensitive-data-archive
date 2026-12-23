@@ -1,5 +1,5 @@
 {{- if eq "isolated" .Values.global.schemaType }}
-{{- if ne "" .Values.global.sync.remote.host }}
+{{- if .Values.global.sync.enabled }}
 {{- if or (or (eq "all" .Values.global.deploymentType) (eq "internal" .Values.global.deploymentType) ) (not .Values.global.deploymentType) }}
 apiVersion: apps/v1
 kind: Deployment
@@ -75,23 +75,41 @@ spec:
         env:
           - name: CONFIGFILE
             value: {{ include "confFile" . }}
+          - name: CONFIG_FILE
+            value: {{ include "confFile" . }}
+          {{- range $name, $value := .Values.global.observability.env }}
+          - name: {{ $name }}
+            value: {{ $value | quote }}
+          {{- end }}
+        {{- if eq "prometheus" .Values.global.observability.env.OTEL_METRICS_EXPORTER }}
+        ports:
+          - name: prometheus
+            containerPort: {{ default 9464 .Values.global.observability.env.OTEL_EXPORTER_PROMETHEUS_PORT }}
+            protocol: TCP
+        {{- end }}
         resources:
 {{ toYaml .Values.sync.resources | trim | indent 10 }}
         volumeMounts:
-      {{- if not .Values.global.vaultSecrets }}
-          - name: c4gh
-            mountPath: {{ template "c4ghPath" . }}
-          - name: config
-            mountPath: {{ template "configPath" . }}
-      {{- end }}
-  {{- if eq "posix" .Values.global.archive.storageType }}
-          - name: archive
-            mountPath: {{ .Values.global.archive.volumePath | quote }}
-  {{- end }}
-  {{- if and (not .Values.global.pkiService) .Values.global.tls.enabled }}
-          - name: tls
-            mountPath: {{ template "tlsPath" . }}
-  {{- end }}
+        {{- if not .Values.global.vaultSecrets }}
+        - name: c4gh
+          mountPath: {{ template "c4ghPath" . }}
+        - name: config
+          mountPath: {{ template "configPath" . }}
+        {{- end }}
+        {{- if .Values.global.archive.posix }}
+          {{- include "sda.posixVolumeMounts" (dict
+              "config" .Values.global.archive
+              "name" "archive") | nindent 8 }}
+        {{- end }}
+        {{- if .Values.global.sync.destination.posix }}
+          {{- include "sda.posixVolumeMounts" (dict
+              "config" .Values.global.sync.destination
+              "name" "syncDestination") | nindent 8 }}
+        {{- end }}
+        {{- if and (not .Values.global.pkiService) .Values.global.tls.enabled }}
+        - name: tls
+          mountPath: {{ template "tlsPath" . }}
+        {{- end }}
       enableServiceLinks: false
       volumes:
       {{- if and (not .Values.global.pkiService) .Values.global.tls.enabled }}
@@ -121,17 +139,16 @@ spec:
             defaultMode: 0440
             secretName: {{ template "sda.fullname" . }}-sync
     {{- end }}
-  {{- if eq "posix" .Values.global.archive.storageType }}
-        - name: archive
-    {{- if .Values.global.archive.existingClaim }}
-          persistentVolumeClaim:
-            claimName: {{ .Values.global.archive.existingClaim }}
-    {{- else }}
-          nfs:
-            server: {{ required "An archive NFS server is required" .Values.global.archive.nfsServer | quote }}
-            path: {{ if .Values.global.archive.nfsPath }}{{ .Values.global.archive.nfsPath | quote }}{{ else }}{{ "/" }}{{ end }}
-    {{- end }}
-  {{- end }}
+      {{- if .Values.global.archive.posix }}
+        {{- include "sda.posixVolumes" (dict
+            "config" .Values.global.archive
+            "name" "archive") | nindent 8 }}
+      {{- end }}
+      {{- if .Values.global.sync.destination.posix }}
+        {{- include "sda.posixVolumes" (dict
+            "config" .Values.global.sync.destination
+            "name" "syncDestination") | nindent 8 }}
+      {{- end }}
       restartPolicy: Always
 {{- end }}
 {{- end }}

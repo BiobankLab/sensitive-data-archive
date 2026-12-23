@@ -16,7 +16,7 @@ services:
         condition: service_healthy
     environment:
       - PGPASSWORD=rootpasswd
-    image: python:3.11-slim-bookworm
+    image: ghcr.io/neicnordic/sda-ci-mirror:python-3.14-slim-trixie
     volumes:
       - ./scripts:/scripts
       - shared:/shared
@@ -24,7 +24,7 @@ services:
 
   database_init:
     container_name: database_init
-    image: postgres:15.4-alpine
+    image: ghcr.io/neicnordic/sda-ci-mirror:postgres-15.4-alpine
     command:
       - "/bin/sh"
       - "-c"
@@ -94,28 +94,17 @@ services:
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
 
-  minio:
-    image: minio/minio
-    command: server /data  --console-address ":9001"
+  s3:
+    extends:
+      file: ceph-rgw.yml
+      service: ceph
     container_name: s3
-    environment:
-      - MINIO_ROOT_USER=access
-      - MINIO_ROOT_PASSWORD=secretKey
-      - MINIO_SERVER_URL=http://127.0.0.1:9000
-    healthcheck:
-      test: ["CMD", "curl", "-fkq", "http://localhost:9000/minio/health/live"]
-      interval: 10s
-      timeout: 2s
-      retries: 6
     ports:
       - "19000:9000"
-      - "19001:9001"
-    volumes:
-      - minio_data:/data
 
   validator-orchestrator_init:
     container_name: validator-orchestrator_init
-    image: golang:1.25-alpine
+    image: ghcr.io/neicnordic/sda-ci-mirror:golang-1.27-alpine
     depends_on:
       credentials:
         condition: service_completed_successfully
@@ -171,10 +160,7 @@ services:
 
   validator-orchestrator:
     build:
-      args:
-        GOLANG_VERSION: ${GOLANG_VERSION:-1.20}
-      context: ../../sda
-      target: debug
+      context: ../../sda-validator/orchestrator
     security_opt: # Unconfine seccomp and apparmor to allow apptainer to create usernamespaces within the container
       - seccomp=unconfined
       - apparmor=unconfined
@@ -200,6 +186,7 @@ services:
       - DATABASE_PORT=5432
       - DATABASE_USER=validator_orchestrator
       - DATABASE_PASSWORD=validator_orchestrator
+      - DATABASE_NAME=sda_validator_orchestrator
       - CONFIG_FILE=/validators/config/config.yaml
       - JWT_PUB_KEY_URL=http://localhost:8800/oidc/jwk
       - RBAC_POLICY_FILE_PATH=/validators/config/rbac.policy
@@ -222,14 +209,13 @@ services:
       args:
         GOLANG_VERSION: ${GOLANG_VERSION:-1.20}
       context: ../../sda
-      target: debug
     image: ghcr.io/biobanklab/sensitive-data-archive:PR${PR_NUMBER}
     command: [ sda-s3inbox ]
     container_name: s3inbox
     depends_on:
       credentials:
         condition: service_completed_successfully
-      minio:
+      s3:
         condition: service_healthy
       mock-aai:
         condition: service_healthy
@@ -240,9 +226,9 @@ services:
     environment:
       - BROKER_PASSWORD=inbox
       - BROKER_USER=inbox
-      - BROKER_ROUTINGKEY=inbox
-      - DB_PASSWORD=inbox
-      - DB_USER=inbox
+      - ROUTING_KEY=inbox
+      - DATABASE_PASSWORD=inbox
+      - DATABASE_USER=inbox
     extra_hosts:
       - "localhost:host-gateway"
     restart: always
@@ -270,8 +256,8 @@ services:
     environment:
       - BROKER_PASSWORD=api
       - BROKER_USER=api
-      - DB_PASSWORD=api
-      - DB_USER=api
+      - DATABASE_PASSWORD=api
+      - DATABASE_USER=api
     extra_hosts:
       - "localhost:host-gateway"
     image: ghcr.io/biobanklab/sensitive-data-archive:PR${PR_NUMBER}
@@ -312,7 +298,7 @@ services:
       interval: 10s
       timeout: 2s
       retries: 6
-    image: registry.gitlab.ics.muni.cz:443/perun/deployment/proxyidp/proxyidp-public-docker-images/ls_aai_mock:2.5.3-broker2.1.13-tomcat9.0-jdk21
+    image: harbor.nbis.se/test/ls_aai_mock:2.5.3-broker2.1.13-tomcat9.0-jdk21
     ports:
       - "8800:8080"
     volumes:
@@ -332,7 +318,7 @@ services:
       interval: 10s
       timeout: 2s
       retries: 6
-    image: mysql/mysql-server:latest
+    image: ghcr.io/neicnordic/sda-ci-mirror:mysql-mysql-server-8.0.32-1.2.11-server
     volumes:
       - ./sda/aai-mock/aai-mock.sql:/docker-entrypoint-initdb.d/1.sql
 
@@ -351,7 +337,7 @@ services:
         condition: service_started
     extra_hosts:
       - "localhost:host-gateway"
-    image: golang:1.25-alpine
+    image: ghcr.io/neicnordic/sda-ci-mirror:golang-1.27-alpine
     profiles:
       - tests
     volumes:
@@ -359,8 +345,13 @@ services:
       - ./tests/validator-orchestrator:/tests
 
 volumes:
-  minio_data:
   postgres_data:
   rabbitmq_data:
   shared:
   validators:
+
+networks:
+  default:
+    driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: "1400"

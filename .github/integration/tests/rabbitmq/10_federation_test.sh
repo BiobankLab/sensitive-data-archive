@@ -31,6 +31,20 @@ until curl -s --cacert /tmp/certs/ca.crt -u guest:guest "https://$MQHOST/api/fed
 	sleep 2
 done
 
+# A message published before its shovels run is lost, so wait for the four
+# cega_* shovels and to_cega, not only for the federation link.
+RETRY_TIMES=0
+until curl -s --cacert /tmp/certs/ca.crt -u guest:guest "https://$MQHOST/api/shovels/sda" |
+	jq -e '[.[] | select((.name | startswith("cega_")) or .name == "to_cega") | select(.state == "running")] | length == 5' >/dev/null; do
+	echo "waiting for shovels to start"
+	RETRY_TIMES=$((RETRY_TIMES + 1))
+	if [ "$RETRY_TIMES" -eq 30 ]; then
+		echo "::error::Time out while waiting for shovels to start"
+		exit 1
+	fi
+	sleep 2
+done
+
 for r in completed errors inbox verified; do
 	curl -s --cacert /tmp/certs/ca.crt -X DELETE -u test:test "https://$CEGA/api/queues/cega/$r/contents"
 done

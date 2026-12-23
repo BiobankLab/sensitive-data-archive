@@ -21,21 +21,21 @@ bootstrap: go-version-check docker-version-check
 # build containers
 build-all: build-postgresql build-rabbitmq build-sda build-sda-download build-sda-sftp-inbox build-sda-admin build-sda-validator-orchestrator
 build-postgresql:
-	@cd postgresql && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-postgres .
+	@cd postgresql && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-postgres .
 build-rabbitmq:
-	@cd rabbitmq && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-rabbitmq .
+	@cd rabbitmq && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-rabbitmq .
 build-sda:
-	@cd sda && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F) .
+	@cd sda && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F) .
 build-sda-download:
-	@cd sda-download && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-download .
+	@cd sda-download && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-download .
 build-sda-sftp-inbox:
-	@cd sda-sftp-inbox && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-sftp-inbox .
+	@cd sda-sftp-inbox && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-sftp-inbox .
 build-sda-admin:
 	@cd sda-admin && go build
 build-sda-doa:
-	@cd sda-doa && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-doa .
+	@cd sda-doa && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-doa .
 build-sda-validator-orchestrator:
-	@cd sda-validator/orchestrator && docker build -t ghcr.io/neicnordic/sensitive-data-archive:PR$$(date +%F)-validator-orchestrator .
+	@cd sda-validator/orchestrator && docker build -t ghcr.io/biobanklab/sensitive-data-archive:PR$$(date +%F)-validator-orchestrator .
 
 
 go-version-check: SHELL:=/bin/bash
@@ -175,7 +175,7 @@ integrationtest-sda-download-v2-down:
 	@PR_NUMBER=$$(date +%F) docker compose -f .github/integration/sda-download-v2-integration.yml down -v --remove-orphans
 
 # Lightweight dev stack for download API v2 (webapp development)
-dev-download-v2-up: build-all
+dev-download-v2-up: build-postgresql build-sda
 	@PR_NUMBER=$$(date +%F) docker compose -f dev-tools/download-v2-dev/compose.yml up -d
 	@echo ""
 	@echo "Download API v2 ready at http://localhost:8085"
@@ -184,6 +184,16 @@ dev-download-v2-up: build-all
 
 dev-download-v2-down:
 	@PR_NUMBER=$$(date +%F) docker compose -f dev-tools/download-v2-dev/compose.yml down -v --remove-orphans
+
+# Dev stack for end-to-end key rotation tests (pipeline + download)
+dev-key-rotation-up: build-all
+	@PR_NUMBER=$$(date +%F) docker compose -f dev-tools/key-rotation-test/compose.yml up -d
+	@echo ""
+	@echo "Key rotation test stack ready."
+	@echo "Get a token:  TOKEN=\$$(curl -s http://localhost:8000/tokens | jq -r '.[0]')"
+
+dev-key-rotation-down:
+	@PR_NUMBER=$$(date +%F) docker compose -f dev-tools/key-rotation-test/compose.yml down -v --remove-orphans
 
 # Download benchmark (compares old vs new public endpoints)
 # Uses sda-benchmark.yml which extends sda-s3-integration.yml with benchmark services
@@ -262,6 +272,8 @@ test-sda-sftp-inbox:
 	@docker run --rm -v ./sda-sftp-inbox:/inbox maven:3.9.4-eclipse-temurin-21-alpine sh -c "cd /inbox && mvn test -B"
 test-sda-admin:
 	@cd sda-admin && go test ./... -count=1
+test-sda-doa:
+	@docker run --rm -v ./sda-doa:/doa maven:3.9.16-eclipse-temurin-25 sh -c "cd /doa && mvn test -B -Dtest='!LocalEGADOAApplicationTests'"
 
 # local k8s with k3d
 k3d-version-check: SHELL:=/bin/bash
@@ -281,10 +293,10 @@ k3d-version-check:
 	@if [ ! $$(command -v kubectl) ]; then\
 		echo "kubectl is missing";\
 	fi
+# Host ports for the ingress. CI sets this empty, its tests never use them.
+K3D_PORTS ?= --port "80:80@loadbalancer" --port "443:443@loadbalancer"
 k3d-create-cluster:
-	@k3d cluster create --agents 2 --image rancher/k3s:v1.34.2-k3s1 \
-	--port "80:80@loadbalancer" \
-	--port "443:443@loadbalancer"
+	@k3d cluster create --agents 2 --image rancher/k3s:v1.36.3-k3s1 $(K3D_PORTS)
 k3d-delete-cluster:
 	@k3d cluster delete
 k3d-deploy-dependencies-federated:

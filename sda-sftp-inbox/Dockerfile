@@ -2,7 +2,12 @@ FROM maven:3-eclipse-temurin-22-alpine as builder
 
 COPY pom.xml .
 
-RUN mvn dependency:go-offline --no-transfer-progress
+# Maven Central rate limits shared CI runners, and Maven's own retries give up
+# within a minute. -U makes a new attempt ask again for what failed before.
+RUN for i in 1 2 3; do \
+        mvn dependency:go-offline -U --no-transfer-progress && exit 0; \
+        [ "$i" = 3 ] || sleep $((i * 60)); \
+    done; exit 1
 
 COPY src/ /src/
 

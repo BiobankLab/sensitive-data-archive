@@ -22,18 +22,24 @@ type endpointConfig struct {
 func loadConfig(backendName string) ([]*endpointConfig, error) {
 	var endpointConf []*endpointConfig
 
-	if err := viper.UnmarshalKey(
+	err := viper.UnmarshalKey(
 		"storage."+backendName+".posix",
 		&endpointConf,
 		func(config *mapstructure.DecoderConfig) {
 			config.WeaklyTypedInput = true
 			config.ZeroFields = true
 		},
-	); err != nil {
+	)
+	if err != nil {
 		return nil, err
 	}
 
+	var writerEndpoints []*endpointConfig
+
 	for _, e := range endpointConf {
+		// A writer_disabled entry is the config for a reader. Writing to it is
+		// not supported, and deleting counts as a write, so it is dropped here
+		// and the writer never sees it.
 		if e.WriterDisabled {
 			continue
 		}
@@ -47,26 +53,33 @@ func loadConfig(backendName string) ([]*endpointConfig, error) {
 			}
 			e.maxSizeBytes = byteSize.Bytes()
 		}
+
+		writerEndpoints = append(writerEndpoints, e)
 	}
 
-	return endpointConf, nil
+	return writerEndpoints, nil
 }
 
 func (endpointConf *endpointConfig) isUsable(ctx context.Context, backendName string, locationBroker locationbroker.LocationBroker) (bool, error) {
-	count, err := locationBroker.GetObjectCount(ctx, backendName, endpointConf.Path)
-	if err != nil {
-		return false, err
-	}
-	if count >= endpointConf.MaxObjects && endpointConf.MaxObjects > 0 {
-		return false, nil
+	// Only ask the location broker, whose database lookup can be slow, for the limits that are set
+	if endpointConf.MaxObjects > 0 {
+		count, err := locationBroker.GetObjectCount(ctx, backendName, endpointConf.Path)
+		if err != nil {
+			return false, err
+		}
+		if count >= endpointConf.MaxObjects {
+			return false, nil
+		}
 	}
 
-	size, err := locationBroker.GetSize(ctx, backendName, endpointConf.Path)
-	if err != nil {
-		return false, err
-	}
-	if size >= endpointConf.maxSizeBytes && endpointConf.maxSizeBytes > 0 {
-		return false, nil
+	if endpointConf.maxSizeBytes > 0 {
+		size, err := locationBroker.GetSize(ctx, backendName, endpointConf.Path)
+		if err != nil {
+			return false, err
+		}
+		if size >= endpointConf.maxSizeBytes {
+			return false, nil
+		}
 	}
 
 	return true, nil

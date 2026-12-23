@@ -20,12 +20,13 @@ import (
 	"github.com/dgraph-io/ristretto"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"github.com/lestrrat-go/jwx/v2/jws"
-	"github.com/lestrrat-go/jwx/v2/jwt"
-	"github.com/neicnordic/sensitive-data-archive/cmd/download/audit"
+	"github.com/jwx-go/jwkfetch/v4"
+	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jws"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 	"github.com/neicnordic/sensitive-data-archive/cmd/download/config"
 	"github.com/neicnordic/sensitive-data-archive/cmd/download/visa"
+	"github.com/neicnordic/sensitive-data-archive/internal/audit"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -57,10 +58,23 @@ type AuthContext struct {
 	AuthSource string
 }
 
+// jwksMinRefreshInterval bounds how often the JWKS is refetched on unknown key IDs.
+const jwksMinRefreshInterval = time.Minute
+
+// jwksFetchTimeout bounds a JWKS fetch, including reading the response body.
+var jwksFetchTimeout = 10 * time.Second
+
 // Authenticator validates JWT tokens.
 type Authenticator struct {
 	Keyset jwk.Set
 	mu     sync.RWMutex
+
+	// jwksURL is the configured JWKS endpoint; empty disables refetching.
+	jwksURL string
+	// staticKeys holds the keys from jwt.pubkey-path, kept across JWKS refetches.
+	staticKeys  jwk.Set
+	refreshMu   sync.Mutex
+	lastRefresh time.Time
 }
 
 // SessionCache holds cached session data using ristretto.
@@ -140,9 +154,13 @@ func InitAuth() error {
 
 	// Load from URL if configured (can be used in addition to or instead of path)
 	if pubKeyURL != "" {
+		auth.staticKeys = auth.Keyset
+		auth.jwksURL = pubKeyURL
 		if err := auth.loadKeysFromURL(pubKeyURL); err != nil {
 			return fmt.Errorf("failed to load JWT keys from URL: %w", err)
 		}
+		// Counts as a refresh, so an unknown kid right after startup does not refetch.
+		auth.lastRefresh = time.Now()
 		log.Infof("JWT keys loaded from URL: %s", pubKeyURL)
 	}
 
@@ -181,7 +199,7 @@ func (a *Authenticator) loadKeysFromPath(keyPath string) error {
 			return fmt.Errorf("failed to read key file %s: %w", path, err)
 		}
 
-		key, err := jwk.ParseKey(keyData, jwk.WithPEM(true))
+		key, err := jwk.ParseKey(keyData, jwk.WithX509(true))
 		if err != nil {
 			log.Warnf("failed to parse key from %s: %v (skipping)", path, err)
 
@@ -196,48 +214,101 @@ func (a *Authenticator) loadKeysFromPath(keyPath string) error {
 			return fmt.Errorf("failed to add key to set: %w", err)
 		}
 
-		log.Debugf("Loaded key with ID: %s", key.KeyID())
+		kid, _ := key.KeyID()
+		log.Debugf("Loaded key with ID: %s", kid)
 
 		return nil
 	})
 }
 
-// loadKeysFromURL fetches keys from a JWKS endpoint.
+// loadKeysFromURL fetches keys from a JWKS endpoint and replaces the keyset
+// with the static keys plus the fetched ones. On error the keyset is unchanged.
 func (a *Authenticator) loadKeysFromURL(jwksURL string) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
 	parsedURL, err := url.ParseRequestURI(jwksURL)
 	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
 		return fmt.Errorf("invalid JWKS URL: %s", jwksURL)
 	}
 
-	keySet, err := jwk.Fetch(context.Background(), jwksURL)
+	ctx, cancel := context.WithTimeout(context.Background(), jwksFetchTimeout)
+	defer cancel()
+
+	// The fetcher ignores ctx for the HTTP request, so the client timeout is what bounds a stalled response.
+	client := jwkfetch.NewClient()
+	keySet, err := client.Fetch(ctx, jwksURL)
 	if err != nil {
 		return fmt.Errorf("failed to fetch JWKS: %w", err)
 	}
 
+	newSet := jwk.NewSet()
+	if a.staticKeys != nil {
+		if newSet, err = a.staticKeys.Clone(); err != nil {
+			return fmt.Errorf("failed to copy static keys: %w", err)
+		}
+	}
+
 	// Add all keys from the fetched keyset
-	for iter := keySet.Keys(context.Background()); iter.Next(context.Background()); {
-		key, ok := iter.Pair().Value.(jwk.Key)
-		if !ok {
-			log.Warn("unexpected key type in JWKS response, skipping")
+	it := keySet.All()
+	// for it := u.Keyset.Keys(context.Background()); it.Next(context.Background()); {
+	for _, v := range it {
+		keyID, ok := v.KeyID()
+		if !ok || keyID == "" {
+			if err := jwk.AssignKeyID(v); err != nil {
+				log.Warnf("AssignKeyID failed: %v", err)
 
-			continue
+				continue
+			}
 		}
-		if err := jwk.AssignKeyID(key); err != nil {
-			log.Warnf("failed to assign key ID: %v", err)
-
-			continue
-		}
-		if err := a.Keyset.AddKey(key); err != nil {
-			log.Warnf("failed to add key: %v", err)
+		if err := newSet.AddKey(v); err != nil {
+			log.Warnf("failed to add key: %v", err.Error())
 
 			continue
 		}
 	}
 
+	a.mu.Lock()
+	a.Keyset = newSet
+	a.mu.Unlock()
+
 	return nil
+}
+
+// refreshKeys refetches the JWKS, at most once per jwksMinRefreshInterval.
+// Concurrent callers wait for an in-flight refetch instead of starting another.
+func (a *Authenticator) refreshKeys() {
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
+
+	if time.Since(a.lastRefresh) < jwksMinRefreshInterval {
+		return
+	}
+	// Set before fetching so a failing endpoint is rate-limited too.
+	a.lastRefresh = time.Now()
+
+	if err := a.loadKeysFromURL(a.jwksURL); err != nil {
+		log.Warnf("JWKS refresh failed, keeping existing keys: %v", err)
+
+		return
+	}
+	log.Infof("JWT keys refreshed from URL: %s", a.jwksURL)
+}
+
+// hasUnknownKey reports whether err means no key matched because the token's
+// kid is not in keys, e.g. after issuer key rotation. A token without kid
+// counts as unknown. Other failures (expiry, bad signature with a known kid)
+// return false.
+func hasUnknownKey(tokenStr string, err error, keys jwk.Set) bool {
+	if !errors.Is(err, errNoKeys) && !errors.Is(err, jws.VerificationError()) {
+		return false
+	}
+
+	msg, parseErr := jws.Parse([]byte(tokenStr))
+	if parseErr != nil || len(msg.Signatures()) == 0 {
+		return false
+	}
+	kid, _ := msg.Signatures()[0].ProtectedHeaders().KeyID()
+	_, found := keys.LookupKeyID(kid)
+
+	return !found
 }
 
 // looksLikeJWT returns true if token has JWT structure:
@@ -264,18 +335,25 @@ func looksLikeJWT(token string) bool {
 	return true
 }
 
-// verifyJWT validates a JWT token string against the loaded keyset.
-func (a *Authenticator) verifyJWT(tokenStr string) (jwt.Token, error) {
+var errNoKeys = errors.New("no keys configured for token validation")
+
+// keys returns the current keyset. Refreshes replace the set rather than mutate it.
+func (a *Authenticator) keys() jwk.Set {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 
-	if a.Keyset.Len() == 0 {
-		return nil, errors.New("no keys configured for token validation")
+	return a.Keyset
+}
+
+// parseJWT verifies the token signature and standard claims against keys.
+func parseJWT(tokenStr string, keys jwk.Set) (jwt.Token, error) {
+	if keys.Len() == 0 {
+		return nil, errNoKeys
 	}
 
 	token, err := jwt.Parse(
 		[]byte(tokenStr),
-		jwt.WithKeySet(a.Keyset,
+		jwt.WithKeySet(keys,
 			jws.WithInferAlgorithmFromKey(true),
 			jws.WithRequireKid(false),
 		),
@@ -285,9 +363,36 @@ func (a *Authenticator) verifyJWT(tokenStr string) (jwt.Token, error) {
 		return nil, fmt.Errorf("token validation failed: %w", err)
 	}
 
+	return token, nil
+}
+
+// verifyJWT validates a JWT token string against the loaded keyset.
+// If the token's key is unknown and a JWKS URL is configured, the JWKS is
+// refetched (rate-limited) and verification retried once.
+func (a *Authenticator) verifyJWT(tokenStr string) (jwt.Token, error) {
+	// Judge the failure against the keyset actually used, not one a concurrent refresh swapped in.
+	keys := a.keys()
+	token, err := parseJWT(tokenStr, keys)
+	if err != nil && a.jwksURL != "" && hasUnknownKey(tokenStr, err, keys) {
+		a.refreshKeys()
+		token, err = parseJWT(tokenStr, a.keys())
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	tokenIssuer, ok := token.Issuer()
+	if !ok {
+		return nil, errors.New("bad issuer")
+	}
+	// Validate issuer is a valid URI
+	iss, err := url.ParseRequestURI(tokenIssuer)
+	if err != nil || iss.Hostname() == "" {
+		return nil, fmt.Errorf("invalid issuer in token: %v", tokenIssuer)
+	}
+
 	// Validate issuer if configured
 	if issuer := config.OIDCIssuer(); issuer != "" {
-		tokenIssuer := token.Issuer()
 		if tokenIssuer != issuer && tokenIssuer != strings.TrimSuffix(issuer, "/") {
 			return nil, fmt.Errorf("invalid issuer: got %s, expected %s", tokenIssuer, issuer)
 		}
@@ -295,7 +400,10 @@ func (a *Authenticator) verifyJWT(tokenStr string) (jwt.Token, error) {
 
 	// Validate audience if configured
 	if audience := config.OIDCAudience(); audience != "" {
-		aud := token.Audience()
+		aud, ok := token.Audience()
+		if !ok {
+			return nil, errors.New("no audience in token")
+		}
 		found := false
 		for _, a := range aud {
 			if a == audience {
@@ -307,12 +415,6 @@ func (a *Authenticator) verifyJWT(tokenStr string) (jwt.Token, error) {
 		if !found {
 			return nil, errors.New("invalid audience")
 		}
-	}
-
-	// Validate issuer is a valid URI
-	iss, err := url.ParseRequestURI(token.Issuer())
-	if err != nil || iss.Hostname() == "" {
-		return nil, fmt.Errorf("invalid issuer in token: %v", token.Issuer())
 	}
 
 	return token, nil
@@ -347,9 +449,18 @@ func authenticateStructureBased(rawToken string, userinfoClient *visa.UserinfoCl
 			return nil, fmt.Errorf("jwt validation failed: %w", err)
 		}
 
+		iss, ok := token.Issuer()
+		if !ok {
+			return nil, errors.New("failed to extract issuer")
+		}
+		sub, ok := token.Subject()
+		if !ok {
+			return nil, errors.New("failed to extract issuer")
+		}
+
 		return &authResult{
-			Issuer:     token.Issuer(),
-			Subject:    token.Subject(),
+			Issuer:     iss,
+			Subject:    sub,
 			AuthSource: "jwt",
 			Token:      token,
 		}, nil
@@ -477,7 +588,7 @@ func TokenMiddleware(db DatasetLookup, visaValidator *visa.Validator, auditLogge
 
 		// Authenticate: structure-based if visa support is active, legacy otherwise
 		var authCtx AuthContext
-		if needsVisa || config.AuthAllowOpaque() {
+		if needsVisa || config.AuthAllowOpaque() { // nolint:nestif
 			result, authErr := authenticateStructureBased(rawToken, userinfoClient)
 			if authErr != nil {
 				log.Debugf("authentication failed: %v", authErr)
@@ -514,9 +625,24 @@ func TokenMiddleware(db DatasetLookup, visaValidator *visa.Validator, auditLogge
 
 				return
 			}
+
+			iss, ok := token.Issuer()
+			if !ok {
+				auditDenied(c, http.StatusUnauthorized)
+				c.Abort()
+
+				return
+			}
+			subj, ok := token.Subject()
+			if !ok {
+				auditDenied(c, http.StatusUnauthorized)
+				c.Abort()
+
+				return
+			}
 			authCtx = AuthContext{
-				Issuer:     token.Issuer(),
-				Subject:    token.Subject(),
+				Issuer:     iss,
+				Subject:    subj,
 				Token:      token,
 				AuthSource: "jwt",
 			}
@@ -732,7 +858,7 @@ func tokenExpiry(authCtx AuthContext) *time.Time {
 		return nil
 	}
 
-	exp := authCtx.Token.Expiration()
+	exp, _ := authCtx.Token.Expiration()
 	if exp.IsZero() {
 		return nil
 	}
